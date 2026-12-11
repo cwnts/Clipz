@@ -1,0 +1,270 @@
+"""Zero-dependency TOML configuration management for Clipz."""
+
+from __future__ import annotations
+
+import copy
+import os
+import tomllib
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "shortcuts": {
+        "global_enabled": False,
+        "save_clip": "Alt+F10",
+        "save_30s": "Alt+F11",
+        "screenshot": "Alt+F7",
+        "toggle_recording": "Alt+F9",
+        "bookmark": "Alt+F8",
+        "toggle_overlay": "Alt+F6",
+        "open_settings": "Ctrl+,",
+    },
+    "overlay": {
+        "show_on_start": False,
+        "show_auto_clip_events": True,
+        "corner": "top-right",
+    },
+    "general": {
+        "clips_dir": "~/Videos/Clipz",
+        "staging_dir": "~/.cache/clipz/staging",
+        "organize_by_game": True,
+        "filename_template": "{game}_{trigger}_{date}_{time}",
+        "notify": True,
+        "max_storage_gb": 50.0,
+        "auto_cleanup": True,
+        "ui_host": "127.0.0.1",
+        "ui_port": 7420,
+    },
+    "recorder": {
+        "capture_target": "screen",  # screen | portal | DP-1 | HDMI-A-1 | focused
+        "fps": 60,
+        "resolution": "0x0",  # 0x0 = native resolution, or e.g. 1920x1080
+        "container": "mp4",  # mp4 | mkv
+        "codec": "h264",  # h264 | hevc | av1 | auto
+        "bitrate_mode": "cbr",  # cbr | qp | vbr
+        "quality": "20000",  # kbps for cbr, or medium/high/very_high/ultra for qp/vbr
+        "replay_seconds": 60,
+        "replay_storage": "ram",  # ram | disk
+        "restart_replay_on_save": False,
+        "capture_cursor": True,
+        "restore_portal_session": True,
+        "low_power_amd": False,
+        "audio_tracks": ["default_output", "default_input"],
+        "audio_codec": "aac",  # aac | opus
+        "audio_bitrate_kbps": 160,
+        "only_record_when_gaming": False,
+        "game_poll_interval_sec": 3.0,
+    },
+    "autoclip": {
+        "enabled": True,
+        "cooldown_seconds": 15,
+        "post_event_delay_seconds": 4,
+        "gsi_enabled": True,
+        "gsi_host": "127.0.0.1",
+        "gsi_port": 7421,
+        "gsi_min_multikill": 3,
+        "gsi_clip_bomb_defuse": True,
+        "gsi_dota_min_kill_streak": 3,
+        "cs2_gsi_config_dir": "~/.local/share/Steam/steamapps/common/Counter-Strike Global Offensive/game/csgo/cfg",
+        "audio_spike_enabled": False,
+        "audio_spike_label": "AudioSpike",
+        "audio_spike_threshold_db": -6.0,
+        "audio_spike_duration_ms": 250,
+        "audio_spike_source": "@DEFAULT_AUDIO_SOURCE@",
+        "log_watchers": [
+            {
+                "name": "Counter-Strike 2 Console",
+                "game": "Counter-Strike 2",
+                "path": "~/.local/share/Steam/steamapps/common/Counter-Strike Global Offensive/game/csgo/console.log",
+                "enabled": False,
+                "rules": [
+                    {"label": "Ace", "pattern": r"ACE!|scored an ace"},
+                    {"label": "Clutch", "pattern": r"clutched the round"},
+                ],
+            },
+            {
+                "name": "Minecraft Latest Log",
+                "game": "Minecraft",
+                "path": "~/.minecraft/logs/latest.log",
+                "enabled": True,
+                "rules": [
+                    {"label": "Advancement", "pattern": r"has made the advancement \[.+\]"},
+                    {"label": "Challenge", "pattern": r"has completed the challenge \[.+\]"},
+                ],
+            },
+        ],
+    },
+    "naming": {
+        "date_format": "%Y-%m-%d",
+        "time_format": "%H-%M-%S",
+        "fallback_game_name": "Desktop",
+        "game_aliases": {
+            "cs2": "Counter-Strike 2",
+            "dota2": "Dota 2",
+            "hl2_linux": "Team Fortress 2",
+            "tf_linux64": "Team Fortress 2",
+            "eldenring.exe": "Elden Ring",
+            "r5apex.exe": "Apex Legends",
+            "overwatch.exe": "Overwatch 2",
+            "valheim.x86_64": "Valheim",
+            "javaw": "Minecraft",
+            "java": "Minecraft",
+        },
+    },
+}
+
+
+def config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return _migrate_legacy_dir(base / "clipz")
+
+
+def data_dir() -> Path:
+    xdg = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".local" / "share"
+    return _migrate_legacy_dir(base / "clipz")
+
+
+def cache_dir() -> Path:
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".cache"
+    return _migrate_legacy_dir(base / "clipz")
+
+
+def runtime_dir() -> Path:
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        return _migrate_legacy_dir(Path(xdg) / "clipz")
+    return cache_dir() / "run"
+
+
+def _migrate_legacy_dir(target: Path) -> Path:
+    legacy = target.with_name("cachyclip")
+    if not target.exists() and legacy.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            legacy.rename(target)
+        except OSError as exc:
+            raise OSError(f"Unable to migrate existing CachyClip data from {legacy} to {target}") from exc
+    return target
+
+
+def config_path() -> Path:
+    override = os.environ.get("CLIPZ_CONFIG") or os.environ.get("CACHYCLIP_CONFIG")
+    if override:
+        return Path(override).expanduser()
+    return config_dir() / "config.toml"
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = copy.deepcopy(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge(merged[k], v)
+        else:
+            merged[k] = copy.deepcopy(v)
+    return merged
+
+
+def _toml_escape(value: str) -> str:
+    return (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+    )
+
+
+def _format_toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, str):
+        return f'"{_toml_escape(value)}"'
+    if isinstance(value, list):
+        items = ", ".join(_format_toml_value(item) for item in value)
+        return f"[{items}]"
+    if isinstance(value, dict):
+        pairs = ", ".join(f'"{_toml_escape(str(k))}" = {_format_toml_value(v)}' for k, v in value.items())
+        return "{" + pairs + "}"
+    raise TypeError(f"Unsupported TOML value type: {type(value).__name__}")
+
+
+def dumps_toml(cfg: dict[str, Any]) -> str:
+    """Serialize configuration dictionary to valid TOML using pure Python stdlib."""
+    lines: list[str] = ["# Clipz Configuration — 100% Local, Zero Social\n"]
+    for section, content in cfg.items():
+        if not isinstance(content, dict):
+            lines.append(f"{section} = {_format_toml_value(content)}")
+            continue
+        lines.append(f"[{section}]")
+        nested_dicts: list[tuple[str, dict[str, Any]]] = []
+        array_of_tables: list[tuple[str, list[dict[str, Any]]]] = []
+        for k, v in content.items():
+            if isinstance(v, dict):
+                nested_dicts.append((k, v))
+            elif isinstance(v, list) and v and all(isinstance(i, dict) for i in v):
+                array_of_tables.append((k, v))
+            else:
+                lines.append(f"{k} = {_format_toml_value(v)}")
+        for sub_k, sub_v in nested_dicts:
+            lines.append(f"\n[{section}.{sub_k}]")
+            for kk, vv in sub_v.items():
+                key_fmt = f'"{_toml_escape(kk)}"' if any(c in kk for c in ". -/\\") else kk
+                lines.append(f"{key_fmt} = {_format_toml_value(vv)}")
+        for arr_k, arr_items in array_of_tables:
+            for item in arr_items:
+                lines.append(f"\n[[{section}.{arr_k}]]")
+                sub_lists: list[tuple[str, list[dict[str, Any]]]] = []
+                for ik, iv in item.items():
+                    if isinstance(iv, list) and iv and all(isinstance(x, dict) for x in iv):
+                        sub_lists.append((ik, iv))
+                    else:
+                        lines.append(f"{ik} = {_format_toml_value(iv)}")
+                for sl_k, sl_items in sub_lists:
+                    for sl_item in sl_items:
+                        lines.append(f"\n[[{section}.{arr_k}.{sl_k}]]")
+                        for sk, sv in sl_item.items():
+                            lines.append(f"{sk} = {_format_toml_value(sv)}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def load_config(path: Path | None = None) -> dict[str, Any]:
+    """Load configuration merged with defaults; creates default file if absent."""
+    target = path or config_path()
+    if not target.exists():
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+        save_config(cfg, target)
+        return cfg
+    with target.open("rb") as fh:
+        raw = tomllib.load(fh)
+    cfg = _deep_merge(DEFAULT_CONFIG, raw)
+    general = raw.get("general", {})
+    if isinstance(general, dict) and general.get("clips_dir") == "~/Videos/CachyClip":
+        old_clips = expand_path("~/Videos/CachyClip")
+        new_clips = expand_path("~/Videos/Clipz")
+        if not old_clips.exists() or not new_clips.exists():
+            if old_clips.exists():
+                old_clips.rename(new_clips)
+            cfg["general"]["clips_dir"] = "~/Videos/Clipz"
+            save_config(cfg, target)
+    return cfg
+
+
+def save_config(cfg: dict[str, Any], path: Path | None = None) -> Path:
+    """Persist configuration to TOML atomically."""
+    target = path or config_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".toml.tmp")
+    tmp.write_text(dumps_toml(cfg), encoding="utf-8")
+    tmp.replace(target)
+    return target
+
+
+def expand_path(raw: str) -> Path:
+    return Path(os.path.expandvars(raw)).expanduser()

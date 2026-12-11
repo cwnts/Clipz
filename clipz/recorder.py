@@ -1,0 +1,333 @@
+"""Replay buffer daemon controller using gpu-screen-recorder (primary) with ffmpeg fallback."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+from .config import expand_path, runtime_dir
+from .db import ClipDatabase
+from .detector import detect_active_context
+from .namer import move_and_name_clip
+from .tools import enforce_storage_quota, generate_thumbnail, notify, probe_media
+
+
+def pid_file_path() -> Path:
+    rdir = runtime_dir()
+    rdir.mkdir(parents=True, exist_ok=True)
+    return rdir / "recorder.pid"
+
+
+def pending_trigger_path() -> Path:
+    rdir = runtime_dir()
+    rdir.mkdir(parents=True, exist_ok=True)
+    return rdir / "pending_trigger.json"
+
+
+def resolve_hook_script() -> Path | None:
+    """Locate the clipz-hook executable passed to gpu-screen-recorder -sc."""
+    which = shutil.which("clipz-hook")
+    if which:
+        return Path(which)
+    for candidate in (
+        Path("/usr/bin/clipz-hook"),
+        Path.home() / ".local" / "bin" / "clipz-hook",
+        Path(__file__).resolve().parent.parent / "bin" / "clipz-hook",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def build_gsr_command(cfg: dict[str, Any], staging_dir: Path, hook_script: Path | None = None) -> list[str]:
+    """Construct verified gpu-screen-recorder CLI arguments from config."""
+    rec = cfg.get("recorder", {})
+    staging_dir.mkdir(parents=True, exist_ok=True)
+
+    target = str(rec.get("capture_target", "screen"))
+    fps = int(rec.get("fps", 60))
+    container = str(rec.get("container", "mp4"))
+    codec = str(rec.get("codec", "h264"))
+    bitrate_mode = str(rec.get("bitrate_mode", "cbr"))
+    quality = str(rec.get("quality", "20000"))
+    replay_sec = max(2, int(rec.get("replay_seconds", 60)))
+    replay_storage = str(rec.get("replay_storage", "ram"))
+    restart_on_save = "yes" if rec.get("restart_replay_on_save", False) else "no"
+    cursor = "yes" if rec.get("capture_cursor", True) else "no"
+    audio_codec = str(rec.get("audio_codec", "aac"))
+    audio_bitrate = int(rec.get("audio_bitrate_kbps", 160))
+
+    cmd = [
+        "gpu-screen-recorder",
+        "-w",
+        target,
+        "-f",
+        str(fps),
+        "-c",
+        container,
+        "-k",
+        codec,
+        "-bm",
+        bitrate_mode,
+        "-q",
+        quality,
+        "-r",
+        str(replay_sec),
+        "-replay-storage",
+        replay_storage,
+        "-restart-replay-on-save",
+        restart_on_save,
+        "-cursor",
+        cursor,
+        "-ac",
+        audio_codec,
+        "-ab",
+        str(audio_bitrate),
+    ]
+
+    resolution = str(rec.get("resolution", "0x0"))
+    if resolution and resolution != "0x0":
+        cmd.extend(["-s", resolution])
+
+    if target == "portal" and rec.get("restore_portal_session", True):
+        cmd.extend(["-restore-portal-session", "yes"])
+
+    if rec.get("low_power_amd", False):
+        cmd.extend(["-low-power", "yes"])
+
+    # Separate audio tracks (repeatable -a flag per gpu-screen-recorder(1))
+    audio_tracks = rec.get("audio_tracks", ["default_output"])
+    if isinstance(audio_tracks, list):
+        for track in audio_tracks:
+            track_str = str(track).strip()
+            if track_str:
+                cmd.extend(["-a", track_str])
+
+    if hook_script:
+        cmd.extend(["-sc", str(hook_script)])
+
+    cmd.extend(["-o", str(staging_dir)])
+    return cmd
+
+
+def write_pending_trigger(trigger: str, game_override: str | None = None) -> None:
+    """Record the trigger metadata briefly so the post-save hook names the clip accurately."""
+    payload = {
+        "trigger": trigger,
+        "game_override": game_override or "",
+        "timestamp": time.time(),
+    }
+    pending_trigger_path().write_text(json.dumps(payload), encoding="utf-8")
+
+
+def consume_pending_trigger(max_age_sec: float = 15.0) -> tuple[str, str]:
+    """Consume recent trigger metadata if present and fresh; defaults to ('Manual', '')."""
+    path = pending_trigger_path()
+    if not path.is_file():
+        return "Manual", ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        path.unlink(missing_ok=True)
+        ts = float(data.get("timestamp", 0.0))
+        if time.time() - ts <= max_age_sec:
+            return str(data.get("trigger") or "Manual"), str(data.get("game_override") or "")
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
+    return "Manual", ""
+
+
+def read_recorder_pid() -> int | None:
+    pfile = pid_file_path()
+    if not pfile.is_file():
+        return None
+    try:
+        pid = int(pfile.read_text(encoding="utf-8").strip())
+        os.kill(pid, 0)
+        return pid
+    except (ValueError, ProcessLookupError, PermissionError, OSError):
+        return None
+
+
+def _signal_for_seconds(seconds: int | None) -> int:
+    """Map requested replay duration to gpu-screen-recorder native signals."""
+    if seconds is None:
+        return signal.SIGUSR1
+    rtmin = getattr(signal, "SIGRTMIN", None)
+    if rtmin is None:
+        return signal.SIGUSR1
+    if seconds <= 10:
+        return rtmin + 1
+    if seconds <= 30:
+        return rtmin + 2
+    if seconds <= 60:
+        return rtmin + 3
+    if seconds <= 300:
+        return rtmin + 4
+    if seconds <= 600:
+        return rtmin + 5
+    return signal.SIGUSR1
+
+
+def trigger_save_clip(
+    *,
+    trigger: str = "Manual",
+    seconds: int | None = None,
+    game_override: str | None = None,
+) -> bool:
+    """Signal the running gpu-screen-recorder replay buffer to save a clip immediately."""
+    pid = read_recorder_pid()
+    if pid is None:
+        return False
+    write_pending_trigger(trigger=trigger, game_override=game_override)
+    sig = _signal_for_seconds(seconds)
+    try:
+        os.kill(pid, sig)
+        return True
+    except OSError:
+        return False
+
+
+def toggle_regular_recording() -> bool:
+    """Send SIGRTMIN to start/stop continuous recording alongside replay mode."""
+    pid = read_recorder_pid()
+    rtmin = getattr(signal, "SIGRTMIN", None)
+    if pid is None or rtmin is None:
+        return False
+    write_pending_trigger(trigger="Recording")
+    try:
+        os.kill(pid, rtmin)
+        return True
+    except OSError:
+        return False
+
+
+def take_screenshot(cfg: dict[str, Any]) -> Path:
+    """Capture a fast GPU screenshot using gpu-screen-recorder or grim/scrot fallback."""
+    ctx = detect_active_context(cfg)
+    staging = expand_path(str(cfg.get("general", {}).get("staging_dir", "~/.cache/clipz/staging")))
+    staging.mkdir(parents=True, exist_ok=True)
+    tmp_shot = staging / f"shot_{int(time.time())}.png"
+
+    target = str(cfg.get("recorder", {}).get("capture_target", "screen"))
+    if shutil.which("gpu-screen-recorder"):
+        res = subprocess.run(
+            ["gpu-screen-recorder", "-w", target, "-o", str(tmp_shot)],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        if res.returncode != 0 or not tmp_shot.is_file():
+            raise RuntimeError(f"Screenshot failed: {res.stderr.strip()}")
+    elif shutil.which("grim"):
+        res = subprocess.run(["grim", str(tmp_shot)], capture_output=True, text=True, timeout=10.0, check=False)
+        if res.returncode != 0 or not tmp_shot.is_file():
+            raise RuntimeError(f"grim screenshot failed: {res.stderr.strip()}")
+    else:
+        raise RuntimeError("No screenshot backend found (install gpu-screen-recorder or grim).")
+
+    dest = move_and_name_clip(tmp_shot, cfg, game_name=ctx.game_name, trigger="Screenshot")
+    notify("Screenshot Saved", f"{ctx.game_name} → {dest.name}", enabled=bool(cfg.get("general", {}).get("notify", True)))
+    return dest
+
+
+def handle_post_save_hook(
+    saved_file: Path,
+    clip_type: str,
+    cfg: dict[str, Any],
+    db: ClipDatabase | None = None,
+) -> dict[str, Any]:
+    """Invoked by gpu-screen-recorder `-sc`: auto-name, organize, probe, thumbnail, index, and enforce quota."""
+    trigger, game_override = consume_pending_trigger()
+    if clip_type == "regular" and trigger == "Manual":
+        trigger = "Recording"
+    elif clip_type == "screenshot":
+        trigger = "Screenshot"
+
+    if game_override:
+        game_name = game_override
+    else:
+        ctx = detect_active_context(cfg)
+        game_name = ctx.game_name
+
+    final_path = move_and_name_clip(saved_file, cfg, game_name=game_name, trigger=trigger)
+    info = probe_media(final_path)
+    thumb = generate_thumbnail(final_path) if final_path.suffix.lower() in {".mp4", ".mkv", ".webm"} else None
+
+    database = db or ClipDatabase()
+    clip_id = database.add_clip(
+        filepath=final_path,
+        game=game_name,
+        trigger_type=trigger,
+        duration_sec=info.duration_sec,
+        size_bytes=info.size_bytes,
+        width=info.width,
+        height=info.height,
+        fps=info.fps,
+        audio_tracks=info.audio_tracks,
+        thumbnail_path=str(thumb) if thumb else "",
+    )
+
+    general = cfg.get("general", {})
+    if general.get("auto_cleanup", True):
+        enforce_storage_quota(database, float(general.get("max_storage_gb", 50.0)))
+
+    notify(
+        f"Clip Saved ({trigger})",
+        f"{game_name} — {final_path.name}",
+        enabled=bool(general.get("notify", True)),
+    )
+    return {
+        "id": clip_id,
+        "filepath": str(final_path),
+        "game": game_name,
+        "trigger": trigger,
+        "duration_sec": info.duration_sec,
+        "size_bytes": info.size_bytes,
+    }
+
+
+class ReplayDaemon:
+    """Manages the gpu-screen-recorder child process with optional game-only auto-start."""
+
+    def __init__(self, cfg: dict[str, Any]) -> None:
+        self.cfg = cfg
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.staging_dir = expand_path(str(cfg.get("general", {}).get("staging_dir", "~/.cache/clipz/staging")))
+
+    def is_running(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self) -> int:
+        if self.is_running() and self.proc:
+            return self.proc.pid
+        if not shutil.which("gpu-screen-recorder"):
+            raise RuntimeError(
+                "gpu-screen-recorder is not installed. On CachyOS, run: sudo pacman -S gpu-screen-recorder"
+            )
+        cmd = build_gsr_command(self.cfg, self.staging_dir, resolve_hook_script())
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        pid_file_path().write_text(str(self.proc.pid), encoding="utf-8")
+        return self.proc.pid
+
+    def stop(self) -> None:
+        if self.is_running() and self.proc:
+            try:
+                self.proc.send_signal(signal.SIGINT)
+                self.proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                try:
+                    self.proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            except ProcessLookupError:
+                pass
+        self.proc = None
+        pid_file_path().unlink(missing_ok=True)

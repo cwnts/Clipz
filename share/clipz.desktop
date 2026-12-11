@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Clipz
+GenericName=Local Game Clipper
+Comment=Lightweight local-only game clipping app for CachyOS (zero social)
+Exec=@BIN_DIR@/clipz-app
+Icon=clipz
+Terminal=false
+Categories=AudioVideo;Video;Recorder;Qt;KDE;
+Keywords=clip;replay;gaming;recorder;cachyos;medal;
+StartupWMClass=clipz

@@ -1,0 +1,235 @@
+"""Lightweight SQLite clip & bookmark library (100% local)."""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+from .config import data_dir
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS clips (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    filepath TEXT NOT NULL UNIQUE,
+    filename TEXT NOT NULL,
+    game TEXT NOT NULL,
+    trigger_type TEXT NOT NULL DEFAULT 'Manual',
+    created_at REAL NOT NULL,
+    duration_sec REAL DEFAULT 0.0,
+    size_bytes INTEGER DEFAULT 0,
+    width INTEGER DEFAULT 0,
+    height INTEGER DEFAULT 0,
+    fps REAL DEFAULT 0.0,
+    audio_tracks INTEGER DEFAULT 1,
+    thumbnail_path TEXT DEFAULT '',
+    favorite INTEGER NOT NULL DEFAULT 0,
+    tags TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS bookmarks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at REAL NOT NULL,
+    game TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT 'Highlight'
+);
+
+CREATE INDEX IF NOT EXISTS idx_clips_game ON clips(game);
+CREATE INDEX IF NOT EXISTS idx_clips_created ON clips(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_clips_favorite ON clips(favorite);
+"""
+
+
+class ClipDatabase:
+    def __init__(self, db_path: Path | None = None) -> None:
+        self.db_path = db_path or (data_dir() / "clips.db")
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        return conn
+
+    def _init_db(self) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.executescript(SCHEMA_SQL)
+
+    def add_clip(
+        self,
+        filepath: Path,
+        game: str,
+        trigger_type: str = "Manual",
+        duration_sec: float = 0.0,
+        size_bytes: int = 0,
+        width: int = 0,
+        height: int = 0,
+        fps: float = 0.0,
+        audio_tracks: int = 1,
+        thumbnail_path: str = "",
+        created_at: float | None = None,
+    ) -> int:
+        ts = created_at if created_at is not None else time.time()
+        resolved = str(filepath.resolve())
+        with closing(self._connect()) as conn, conn:
+            cur = conn.execute(
+                """
+                INSERT INTO clips (
+                    filepath, filename, game, trigger_type, created_at,
+                    duration_sec, size_bytes, width, height, fps,
+                    audio_tracks, thumbnail_path
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(filepath) DO UPDATE SET
+                    filename=excluded.filename,
+                    game=excluded.game,
+                    trigger_type=excluded.trigger_type,
+                    duration_sec=excluded.duration_sec,
+                    size_bytes=excluded.size_bytes,
+                    width=excluded.width,
+                    height=excluded.height,
+                    fps=excluded.fps,
+                    audio_tracks=excluded.audio_tracks,
+                    thumbnail_path=excluded.thumbnail_path
+                """,
+                (
+                    resolved,
+                    filepath.name,
+                    game,
+                    trigger_type,
+                    ts,
+                    duration_sec,
+                    size_bytes,
+                    width,
+                    height,
+                    fps,
+                    audio_tracks,
+                    thumbnail_path,
+                ),
+            )
+            if cur.lastrowid:
+                return int(cur.lastrowid)
+            row = conn.execute("SELECT id FROM clips WHERE filepath = ?", (resolved,)).fetchone()
+            return int(row["id"]) if row else 0
+
+    def list_clips(
+        self,
+        game: str | None = None,
+        search: str | None = None,
+        favorites_only: bool = False,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if game:
+            clauses.append("game = ?")
+            params.append(game)
+        if favorites_only:
+            clauses.append("favorite = 1")
+        if search:
+            clauses.append("(filename LIKE ? OR game LIKE ? OR trigger_type LIKE ? OR tags LIKE ? OR notes LIKE ?)")
+            like = f"%{search}%"
+            params.extend([like, like, like, like, like])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with closing(self._connect()) as conn, conn:
+            rows = conn.execute(
+                f"SELECT * FROM clips {where} ORDER BY created_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_clip(self, clip_id: int) -> dict[str, Any] | None:
+        with closing(self._connect()) as conn, conn:
+            row = conn.execute("SELECT * FROM clips WHERE id = ?", (clip_id,)).fetchone()
+        return dict(row) if row else None
+
+    def update_clip(
+        self,
+        clip_id: int,
+        *,
+        filepath: Path | None = None,
+        game: str | None = None,
+        favorite: bool | None = None,
+        tags: str | None = None,
+        notes: str | None = None,
+        thumbnail_path: str | None = None,
+    ) -> bool:
+        updates: list[str] = []
+        params: list[Any] = []
+        if filepath is not None:
+            updates.extend(["filepath = ?", "filename = ?"])
+            params.extend([str(filepath.resolve()), filepath.name])
+        if game is not None:
+            updates.append("game = ?")
+            params.append(game)
+        if favorite is not None:
+            updates.append("favorite = ?")
+            params.append(1 if favorite else 0)
+        if tags is not None:
+            updates.append("tags = ?")
+            params.append(tags)
+        if notes is not None:
+            updates.append("notes = ?")
+            params.append(notes)
+        if thumbnail_path is not None:
+            updates.append("thumbnail_path = ?")
+            params.append(thumbnail_path)
+        if not updates:
+            return False
+        params.append(clip_id)
+        with closing(self._connect()) as conn, conn:
+            cur = conn.execute(f"UPDATE clips SET {', '.join(updates)} WHERE id = ?", params)
+            return cur.rowcount > 0
+
+    def delete_clip(self, clip_id: int) -> dict[str, Any] | None:
+        clip = self.get_clip(clip_id)
+        if not clip:
+            return None
+        with closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM clips WHERE id = ?", (clip_id,))
+        return clip
+
+    def list_games(self) -> list[dict[str, Any]]:
+        with closing(self._connect()) as conn, conn:
+            rows = conn.execute(
+                """
+                SELECT game, COUNT(*) AS count, COALESCE(SUM(size_bytes), 0) AS total_bytes
+                FROM clips
+                GROUP BY game
+                ORDER BY count DESC, game ASC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def total_storage_bytes(self) -> int:
+        with closing(self._connect()) as conn, conn:
+            row = conn.execute("SELECT COALESCE(SUM(size_bytes), 0) AS total FROM clips").fetchone()
+        return int(row["total"]) if row else 0
+
+    def oldest_non_favorites(self) -> list[dict[str, Any]]:
+        with closing(self._connect()) as conn, conn:
+            rows = conn.execute(
+                "SELECT * FROM clips WHERE favorite = 0 ORDER BY created_at ASC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_bookmark(self, game: str, label: str = "Highlight") -> int:
+        with closing(self._connect()) as conn, conn:
+            cur = conn.execute(
+                "INSERT INTO bookmarks (created_at, game, label) VALUES (?, ?, ?)",
+                (time.time(), game, label),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_bookmarks(self, limit: int = 50) -> list[dict[str, Any]]:
+        with closing(self._connect()) as conn, conn:
+            rows = conn.execute(
+                "SELECT * FROM bookmarks ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]

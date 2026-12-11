@@ -1,0 +1,16 @@
+[Unit]
+Description=Clipz Lightweight Local Game Replay & Auto-Clipper
+After=graphical-session.target pipewire.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=@BIN_DIR@/clipz daemon
+Restart=on-failure
+RestartSec=3
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+
+[Install]
+WantedBy=graphical-session.target
