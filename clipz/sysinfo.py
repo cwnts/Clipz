@@ -45,6 +45,34 @@ def setup_console() -> None:
                 pass
 
 
+def setup_logging() -> Path | None:
+    """A windowed Windows app has no console: send its output and any native crash trace to a log file instead."""
+    import faulthandler
+
+    log_file: Path | None = None
+    if sys.stderr is None or sys.stdout is None:
+        from .config import cache_dir
+
+        try:
+            directory = cache_dir()
+            directory.mkdir(parents=True, exist_ok=True)
+            log_file = directory / "clipz.log"
+            if log_file.is_file() and log_file.stat().st_size > 512 * 1024:
+                log_file.write_text("", encoding="utf-8")
+            stream = log_file.open("a", encoding="utf-8", errors="replace", buffering=1)
+        except OSError:
+            return None
+        if sys.stdout is None:
+            sys.stdout = stream
+        if sys.stderr is None:
+            sys.stderr = stream
+    try:
+        faulthandler.enable(file=sys.stderr, all_threads=True)
+    except (RuntimeError, ValueError, OSError):
+        pass
+    return log_file
+
+
 def setup_bundled_tools() -> None:
     """Put a bundled ffmpeg (next to the Windows executable) first on PATH so every subprocess finds it."""
     candidates = [install_dir() / "ffmpeg", install_dir() / "ffmpeg" / "bin", install_dir() / "bin"]

@@ -81,6 +81,8 @@ jobs:
           # The desktop app must start and keep running; it is stopped after a few seconds.
           $app = Start-Process -FilePath dist\Clipz\Clipz.exe -ArgumentList "--background" -PassThru
           Start-Sleep -Seconds 12
+          $log = Join-Path $env:LOCALAPPDATA "Clipz\cache\clipz.log"
+          if (Test-Path $log) { Write-Host "----- clipz.log -----"; Get-Content $log; Write-Host "---------------------" }
           if ($app.HasExited) { throw "Clipz.exe exited early with code $($app.ExitCode)" }
           Stop-Process -Id $app.Id -Force
 
