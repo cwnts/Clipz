@@ -961,6 +961,71 @@ class TestClipz(unittest.TestCase):
                 process.kill()
             process.wait(timeout=10)
 
+    # ------------------------------------------------------------------ Windows-only behaviour
+
+    @unittest.skipUnless(sysinfo.IS_WINDOWS, "Windows only")
+    def test_windows_autostart_registry_entry(self) -> None:
+        import winreg
+
+        autostart.set_enabled(False)
+        self.assertFalse(autostart.is_enabled())
+        try:
+            autostart.set_enabled(True)
+            self.assertTrue(autostart.is_enabled())
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, autostart._RUN_KEY) as key:
+                value = winreg.QueryValueEx(key, autostart._RUN_VALUE)[0]
+            self.assertIn("--background", value)
+        finally:
+            autostart.set_enabled(False)
+        self.assertFalse(autostart.is_enabled())
+
+    @unittest.skipUnless(sysinfo.IS_WINDOWS, "Windows only")
+    def test_windows_focus_and_game_detection_do_not_crash(self) -> None:
+        from clipz.detector import detect_active_context
+
+        focus = sysinfo.foreground_window()
+        self.assertTrue(focus is None or (isinstance(focus[0], int) and isinstance(focus[1], str)))
+        context = detect_active_context(load_config())
+        self.assertIsInstance(context.game_name, str)
+
+    @unittest.skipUnless(sysinfo.IS_WINDOWS, "Windows only")
+    def test_windows_hotkeys_register_conflict_and_fire(self) -> None:
+        import ctypes
+
+        from PyQt6 import QtCore
+
+        from clipz.global_shortcuts import GlobalHotkeys, WindowsHotkeyBackend
+
+        app = QtCore.QCoreApplication.instance() or QtCore.QCoreApplication([])
+        hotkeys = GlobalHotkeys()
+        fired: list[str] = []
+        hotkeys.activated.connect(fired.append)
+        hotkeys.apply(True, {"save_clip": "Ctrl+Alt+Shift+F11", "screenshot": "Backspace"})
+        try:
+            self.assertEqual(hotkeys.backend, "Windows")
+            self.assertEqual(hotkeys.states["save_clip"].status, "active", hotkeys.states)
+            self.assertEqual(hotkeys.states["screenshot"].status, "inapp", "bare keys are never system-wide")
+
+            # The same combination is already taken, so a second owner must be told about the conflict.
+            rival = WindowsHotkeyBackend().apply({"bookmark": ("Drop bookmark", "Ctrl+Alt+Shift+F11")})
+            self.assertEqual(rival["bookmark"].status, "conflict")
+
+            # Press the keys for real: Windows delivers WM_HOTKEY to our message-loop thread.
+            user32 = ctypes.WinDLL("user32")
+            keys = [0x11, 0x12, 0x10, 0x7A]  # Ctrl, Alt, Shift, F11
+            for vk in keys:
+                user32.keybd_event(vk, 0, 0, 0)
+            for vk in reversed(keys):
+                user32.keybd_event(vk, 0, 2, 0)
+            deadline = time.time() + 5
+            while time.time() < deadline and not fired:
+                app.processEvents()
+                time.sleep(0.05)
+            self.assertEqual(fired, ["save_clip"])
+        finally:
+            hotkeys.apply(False, {})
+            hotkeys.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
