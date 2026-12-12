@@ -91,9 +91,18 @@ def run_doctor(cfg: dict[str, Any]) -> str:
             ]
         )
     else:
+        if compositor == "KDE Plasma":
+            lines.extend(
+                [
+                    "  Easiest: open the Clipz app → Settings → Shortcuts → enable system-wide hotkeys.",
+                    "  Clipz assigns the keys in KDE for you (keep the app running in the tray).",
+                    "  Or, without the app, add these in System Settings → Shortcuts → Add Command:",
+                ]
+            )
+        else:
+            lines.append("  Bind these commands in your desktop's keyboard shortcut settings:")
         lines.extend(
             [
-                "  In KDE System Settings → Keyboard → Shortcuts → Add New → Command:",
                 "    Save Clip (Alt+F10):      clipz save",
                 "    Save Last 30s (Alt+F11):  clipz save --seconds 30",
                 "    Toggle Rec (Alt+F9):      clipz record-toggle",

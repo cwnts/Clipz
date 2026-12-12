@@ -12,15 +12,17 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .autoclip import AutoClipEngine, generate_cs2_gsi_config
-from .config import config_path, load_config
+from .autoclip import AutoClipEngine, install_cs2_gsi_config
+from .config import config_path, expand_path, load_config
+from .daemon import DaemonLock, write_status
 from .db import ClipDatabase
-from .detector import detect_active_context
+from .detector import detect_active_context, find_cs2_cfg_dir
 from .doctor import run_doctor
 from .overlay import write_auto_clip_event
 from .recorder import (
     ReplayDaemon,
     handle_post_save_hook,
+    read_recorder_log_tail,
     take_screenshot,
     toggle_regular_recording,
     trigger_save_clip,
@@ -37,11 +39,16 @@ from .webui import create_ui_server
 
 
 def _cmd_daemon(cfg: dict[str, Any], with_ui: bool) -> int:
-    daemon = ReplayDaemon(cfg)
+    lock = DaemonLock()
+    if not lock.acquire():
+        print("[clipz] A Clipz daemon is already running; nothing to do.", file=sys.stderr, flush=True)
+        return 0
+
+    replay = ReplayDaemon(cfg)
     stop_event = threading.Event()
 
-    def _on_auto_trigger(game: str, label: str) -> None:
-        if not trigger_save_clip(trigger=label, game_override=game or None):
+    def _on_auto_trigger(game: str, label: str, lookback: float | None = None) -> None:
+        if not trigger_save_clip(trigger=label, game_override=game or None, lookback=lookback):
             print(
                 f"[clipz] Auto-clip detected ({label}) but replay buffer is not running.",
                 file=sys.stderr,
@@ -63,42 +70,105 @@ def _cmd_daemon(cfg: dict[str, Any], with_ui: bool) -> int:
 
     only_when_gaming = bool(cfg.get("recorder", {}).get("only_record_when_gaming", False))
     poll_sec = max(1.0, float(cfg.get("recorder", {}).get("game_poll_interval_sec", 3.0)))
+    started_at = time.time()
+    recorder_error = ""
+    failures = 0
+    next_attempt = 0.0
+    last_recorder_start = 0.0
+    last_detect = 0.0
+    wants_recording = not only_when_gaming
+    game_name = ""
+
+    def _publish() -> None:
+        if replay.is_running():
+            state = "recording"
+        elif recorder_error:
+            state = "error"
+        elif only_when_gaming and not wants_recording:
+            state = "waiting_for_game"
+        else:
+            state = "starting"
+        write_status(
+            {
+                "started_at": started_at,
+                "recorder": {
+                    "state": state,
+                    "running": replay.is_running(),
+                    "pid": replay.proc.pid if replay.is_running() and replay.proc else None,
+                    "error": recorder_error,
+                    "game": game_name,
+                    "replay_seconds": int(cfg.get("recorder", {}).get("replay_seconds", 60)),
+                },
+                "autoclip": autoclip.status(),
+            }
+        )
 
     try:
         autoclip.start()
         if with_ui:
             host = str(cfg["general"]["ui_host"])
             port = int(cfg["general"]["ui_port"])
-            ui_server = create_ui_server(host, port)
-            threading.Thread(target=ui_server.serve_forever, daemon=True, name="clipz-ui").start()
-            print(f"[clipz] Local UI running at http://{host}:{port}", flush=True)
+            try:
+                ui_server = create_ui_server(host, port)
+            except OSError as exc:
+                print(f"[clipz] Local web UI unavailable on {host}:{port}: {exc}", file=sys.stderr, flush=True)
+            else:
+                threading.Thread(target=ui_server.serve_forever, daemon=True, name="clipz-ui").start()
+                print(f"[clipz] Local UI running at http://{host}:{port}", flush=True)
 
-        if not only_when_gaming:
-            pid = daemon.start()
-            print(f"[clipz] Replay buffer started (PID {pid})", flush=True)
-
+        was_running = False
         while not stop_event.is_set():
-            if only_when_gaming:
+            now = time.monotonic()
+            if only_when_gaming and now - last_detect >= poll_sec:
+                last_detect = now
                 ctx = detect_active_context(cfg)
-                if ctx.is_game and not daemon.is_running():
-                    pid = daemon.start()
-                    print(f"[clipz] Game detected ({ctx.game_name}) → replay started (PID {pid})", flush=True)
-                elif not ctx.is_game and daemon.is_running():
-                    daemon.stop()
+                wants_recording = ctx.is_game
+                game_name = ctx.game_name if ctx.is_game else ""
+
+            if replay.is_running() and time.monotonic() - last_recorder_start >= 30.0:
+                failures = 0  # it has proven stable
+            if was_running and not replay.is_running():
+                # The recorder died on its own. If it barely lived, back off instead of flapping.
+                if time.monotonic() - last_recorder_start < 30.0:
+                    failures += 1
+                    next_attempt = time.monotonic() + min(60.0, 2.0 * 2 ** (failures - 1))
+                    recorder_error = read_recorder_log_tail(6, latest_run_only=True) or "gpu-screen-recorder stopped unexpectedly"
+                print("[clipz] Recorder stopped unexpectedly.", file=sys.stderr, flush=True)
+                replay.stop()
+            was_running = replay.is_running()
+
+            if wants_recording and not replay.is_running():
+                if time.monotonic() >= next_attempt:
+                    try:
+                        pid = replay.start()
+                    except RuntimeError as exc:
+                        failures += 1
+                        recorder_error = str(exc)
+                        next_attempt = time.monotonic() + min(60.0, 2.0 * 2 ** (failures - 1))
+                        print(f"[clipz] Replay buffer failed to start: {exc}", file=sys.stderr, flush=True)
+                    else:
+                        recorder_error = ""
+                        last_recorder_start = time.monotonic()
+                        was_running = True
+                        reason = f"game detected ({game_name})" if only_when_gaming else "started"
+                        print(f"[clipz] Replay buffer {reason} (PID {pid})", flush=True)
+            elif not wants_recording:
+                recorder_error = ""
+                failures = 0
+                if replay.is_running():
+                    replay.stop()
+                    was_running = False
                     print("[clipz] No game active → replay paused to save resources", flush=True)
-            elif not daemon.is_running():
-                # Restart recorder if it exited unexpectedly
-                time.sleep(1.5)
-                if not stop_event.is_set():
-                    pid = daemon.start()
-                    print(f"[clipz] Replay buffer restarted (PID {pid})", flush=True)
-            stop_event.wait(poll_sec)
+
+            _publish()
+            stop_event.wait(1.0)
     finally:
         autoclip.stop()
-        daemon.stop()
+        replay.stop()
         if ui_server:
             ui_server.shutdown()
             ui_server.server_close()
+        lock.release()
     return 0
 
 
@@ -110,7 +180,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"clipz {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("app", help="Launch the native Qt6 KDE Plasma desktop app")
+    a = sub.add_parser("app", help="Launch the native Qt6 desktop app")
+    a.add_argument("--background", action="store_true", help="Start hidden in the system tray")
 
     d = sub.add_parser("daemon", help="Run the background replay buffer + auto-clipper daemon")
     d.add_argument("--no-ui", action="store_true", help="Run headless without starting the local 127.0.0.1 UI")
@@ -168,8 +239,8 @@ def build_parser() -> argparse.ArgumentParser:
     gsi.add_argument(
         "--csgo-cfg-dir",
         type=Path,
-        default=Path.home() / ".local/share/Steam/steamapps/common/Counter-Strike Global Offensive/game/csgo/cfg",
-        help="Path to CS2 cfg directory",
+        default=None,
+        help="Path to CS2 cfg directory (default: auto-detected from your Steam libraries)",
     )
 
     hk = sub.add_parser("hook", help="Internal post-save hook invoked by gpu-screen-recorder -sc")
@@ -192,7 +263,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "app":
         from .gui import launch_desktop_app
-        return launch_desktop_app()
+
+        try:
+            return launch_desktop_app(["--background"] if args.background else [])
+        except RuntimeError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
     if args.command == "daemon":
         return _cmd_daemon(cfg, with_ui=not args.no_ui)
     if args.command == "save":
@@ -268,12 +344,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{verb} {len(removed)} old non-favorited clip(s).")
         return 0
     if args.command == "cs2-gsi-install":
-        target_dir: Path = args.csgo_cfg_dir.expanduser()
-        target_dir.mkdir(parents=True, exist_ok=True)
-        cfg_file = target_dir / "gamestate_integration_clipz.cfg"
-        cfg_file.write_text(
-            generate_cs2_gsi_config(str(cfg["autoclip"]["gsi_host"]), int(cfg["autoclip"]["gsi_port"])),
-            encoding="utf-8",
+        if args.csgo_cfg_dir is not None:
+            target_dir: Path = args.csgo_cfg_dir.expanduser()
+        else:
+            target_dir = find_cs2_cfg_dir() or expand_path(str(cfg["autoclip"]["cs2_gsi_config_dir"]))
+        cfg_file = install_cs2_gsi_config(
+            target_dir, str(cfg["autoclip"]["gsi_host"]), int(cfg["autoclip"]["gsi_port"])
         )
         print(f"Installed CS2 GSI config to {cfg_file}")
         return 0

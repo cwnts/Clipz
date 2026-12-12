@@ -1,6 +1,6 @@
 # Maintainer: Clipz Local Packaging
 pkgname=clipz
-pkgver=1.1.2
+pkgver=1.2.1
 pkgrel=1
 pkgdesc="Clipz - lightweight local-only game clipping app for CachyOS"
 arch=('any')
@@ -13,8 +13,8 @@ optdepends=(
     'kdotool: active window detection on KDE Plasma Wayland'
     'xdotool: active window detection on X11'
     'grim: fallback Wayland screenshots'
-    'python-dbus: XDG desktop portal global shortcuts'
-    'python-gobject: XDG portal GLib event loop for global shortcuts'
+    'python-dbus: system-wide hotkeys on non-KDE desktops (XDG portal)'
+    'python-gobject: system-wide hotkeys on non-KDE desktops (XDG portal)'
 )
 
 package() {

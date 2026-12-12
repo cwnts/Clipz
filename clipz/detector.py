@@ -26,7 +26,10 @@ _STEAM_LIBRARY_HINTS = [
     Path.home() / ".local/share/Steam/steamapps",
     Path.home() / ".steam/steam/steamapps",
     Path.home() / ".steam/root/steamapps",
+    Path.home() / ".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps",
 ]
+
+_CS2_CFG_SUBPATH = Path("common") / "Counter-Strike Global Offensive" / "game" / "csgo" / "cfg"
 
 _NON_GAME_CLASSES = {
     "firefox",
@@ -95,6 +98,16 @@ def _steam_library_dirs() -> list[Path]:
                 except OSError:
                     pass
     return dirs
+
+
+def find_cs2_cfg_dir(library_dirs: list[Path] | None = None) -> Path | None:
+    """Locate Counter-Strike 2's cfg folder, preferring the Steam library that really has it installed."""
+    libraries = library_dirs if library_dirs is not None else _steam_library_dirs()
+    existing = [lib / _CS2_CFG_SUBPATH for lib in libraries if (lib / _CS2_CFG_SUBPATH).is_dir()]
+    for candidate in existing:
+        if (candidate.parents[3] / ".." / "appmanifest_730.acf").resolve().is_file():
+            return candidate
+    return existing[0] if existing else None
 
 
 def lookup_steam_app_name(app_id: str, extra_dirs: list[Path] | None = None) -> str | None:

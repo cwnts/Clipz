@@ -9,3 +9,12 @@ Terminal=false
 Categories=AudioVideo;Video;Recorder;Qt;KDE;
 Keywords=clip;replay;gaming;recorder;cachyos;medal;
 StartupWMClass=clipz
+Actions=SaveReplay;Screenshot;
+
+[Desktop Action SaveReplay]
+Name=Save Replay
+Exec=@BIN_DIR@/clipz save
+
+[Desktop Action Screenshot]
+Name=Take Screenshot
+Exec=@BIN_DIR@/clipz screenshot

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native Qt6 (KDE Plasma) Desktop App launcher for Clipz."""
+"""Native Qt6 Desktop App launcher for Clipz."""
 import sys
 from pathlib import Path
 
@@ -13,4 +13,8 @@ if (_LIB / "clipz").is_dir() and str(_LIB) not in sys.path:
 from clipz.gui import launch_desktop_app
 
 if __name__ == "__main__":
-    sys.exit(launch_desktop_app())
+    try:
+        sys.exit(launch_desktop_app(sys.argv[1:]))
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)

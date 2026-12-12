@@ -11,11 +11,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .config import expand_path, runtime_dir
+from .config import cache_dir, expand_path, runtime_dir
 from .db import ClipDatabase
 from .detector import detect_active_context
 from .namer import move_and_name_clip
-from .tools import enforce_storage_quota, generate_thumbnail, notify, probe_media
+from .tools import enforce_storage_quota, generate_thumbnail, notify, probe_media, trim_clip
 
 
 def pid_file_path() -> Path:
@@ -116,30 +116,72 @@ def build_gsr_command(cfg: dict[str, Any], staging_dir: Path, hook_script: Path 
     return cmd
 
 
-def write_pending_trigger(trigger: str, game_override: str | None = None) -> None:
+def write_pending_trigger(trigger: str, game_override: str | None = None, trim_seconds: float | None = None) -> None:
     """Record the trigger metadata briefly so the post-save hook names the clip accurately."""
     payload = {
         "trigger": trigger,
         "game_override": game_override or "",
+        "trim_seconds": float(trim_seconds) if trim_seconds else 0.0,
         "timestamp": time.time(),
     }
     pending_trigger_path().write_text(json.dumps(payload), encoding="utf-8")
 
 
-def consume_pending_trigger(max_age_sec: float = 15.0) -> tuple[str, str]:
-    """Consume recent trigger metadata if present and fresh; defaults to ('Manual', '')."""
+def consume_pending_trigger_details(max_age_sec: float = 15.0) -> tuple[str, str, float]:
+    """Consume recent trigger metadata: (trigger, game_override, trim_seconds); defaults to ('Manual', '', 0)."""
     path = pending_trigger_path()
     if not path.is_file():
-        return "Manual", ""
+        return "Manual", "", 0.0
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         path.unlink(missing_ok=True)
         ts = float(data.get("timestamp", 0.0))
         if time.time() - ts <= max_age_sec:
-            return str(data.get("trigger") or "Manual"), str(data.get("game_override") or "")
-    except (OSError, ValueError, json.JSONDecodeError):
+            return (
+                str(data.get("trigger") or "Manual"),
+                str(data.get("game_override") or ""),
+                max(0.0, float(data.get("trim_seconds") or 0.0)),
+            )
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
         pass
-    return "Manual", ""
+    return "Manual", "", 0.0
+
+
+def consume_pending_trigger(max_age_sec: float = 15.0) -> tuple[str, str]:
+    """Consume recent trigger metadata if present and fresh; defaults to ('Manual', '')."""
+    trigger, game, _trim = consume_pending_trigger_details(max_age_sec)
+    return trigger, game
+
+
+def recorder_log_path() -> Path:
+    directory = cache_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / "recorder.log"
+
+
+def read_recorder_log_tail(max_lines: int = 12, *, latest_run_only: bool = False) -> str:
+    """Return the last lines gpu-screen-recorder printed, for error reporting."""
+    try:
+        lines = recorder_log_path().read_text(encoding="utf-8", errors="ignore").strip().splitlines()
+    except OSError:
+        return ""
+    if latest_run_only:
+        for index in range(len(lines) - 1, -1, -1):
+            if lines[index].startswith("--- "):
+                lines = lines[index + 1 :]
+                break
+    return "\n".join(lines[-max_lines:])
+
+
+def _is_recorder_process(pid: int) -> bool:
+    """True only if `pid` is really gpu-screen-recorder, so a recycled PID never receives our signals."""
+    if not Path("/proc/self").exists():
+        return True
+    try:
+        argv0 = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0", 1)[0]
+    except OSError:
+        return False
+    return Path(argv0.decode("utf-8", errors="ignore")).name.startswith("gpu-screen-recorder")
 
 
 def read_recorder_pid() -> int | None:
@@ -149,9 +191,9 @@ def read_recorder_pid() -> int | None:
     try:
         pid = int(pfile.read_text(encoding="utf-8").strip())
         os.kill(pid, 0)
-        return pid
     except (ValueError, ProcessLookupError, PermissionError, OSError):
         return None
+    return pid if _is_recorder_process(pid) else None
 
 
 def _signal_for_seconds(seconds: int | None) -> int:
@@ -179,12 +221,19 @@ def trigger_save_clip(
     trigger: str = "Manual",
     seconds: int | None = None,
     game_override: str | None = None,
+    lookback: float | None = None,
 ) -> bool:
-    """Signal the running gpu-screen-recorder replay buffer to save a clip immediately."""
+    """Signal the running gpu-screen-recorder replay buffer to save a clip immediately.
+
+    `lookback` asks for exactly that many seconds: the next larger native save length is requested from the
+    recorder and the post-save hook trims the clip down to it.
+    """
     pid = read_recorder_pid()
     if pid is None:
         return False
-    write_pending_trigger(trigger=trigger, game_override=game_override)
+    if lookback:
+        seconds = int(lookback) + 1
+    write_pending_trigger(trigger=trigger, game_override=game_override, trim_seconds=lookback)
     sig = _signal_for_seconds(seconds)
     try:
         os.kill(pid, sig)
@@ -237,6 +286,20 @@ def take_screenshot(cfg: dict[str, Any]) -> Path:
     return dest
 
 
+def _trim_to_last_seconds(clip: Path, keep_seconds: float) -> None:
+    """Cut a freshly saved clip down to its final `keep_seconds` (fast stream copy). Keeps the original on any problem."""
+    try:
+        duration = probe_media(clip).duration_sec
+        if duration <= keep_seconds + 1.0:
+            return
+        trimmed = clip.with_name(f".{clip.stem}.trim{clip.suffix}")
+        trim_clip(clip, duration - keep_seconds, duration, output_path=trimmed)
+        if trimmed.is_file() and trimmed.stat().st_size > 0:
+            trimmed.replace(clip)
+    except Exception as exc:  # noqa: BLE001 (a failed trim must never lose the clip)
+        print(f"[clipz] Could not trim clip to the highlight ({exc}); keeping the full buffer", flush=True)
+
+
 def handle_post_save_hook(
     saved_file: Path,
     clip_type: str,
@@ -244,7 +307,7 @@ def handle_post_save_hook(
     db: ClipDatabase | None = None,
 ) -> dict[str, Any]:
     """Invoked by gpu-screen-recorder `-sc`: auto-name, organize, probe, thumbnail, index, and enforce quota."""
-    trigger, game_override = consume_pending_trigger()
+    trigger, game_override, trim_seconds = consume_pending_trigger_details()
     if clip_type == "regular" and trigger == "Manual":
         trigger = "Recording"
     elif clip_type == "screenshot":
@@ -256,6 +319,8 @@ def handle_post_save_hook(
         ctx = detect_active_context(cfg)
         game_name = ctx.game_name
 
+    if trim_seconds > 0:
+        _trim_to_last_seconds(saved_file, trim_seconds)
     final_path = move_and_name_clip(saved_file, cfg, game_name=game_name, trigger=trigger)
     info = probe_media(final_path)
     thumb = generate_thumbnail(final_path) if final_path.suffix.lower() in {".mp4", ".mkv", ".webm"} else None
@@ -304,15 +369,49 @@ class ReplayDaemon:
     def is_running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
+    @staticmethod
+    def _stop_orphan() -> None:
+        """A previous daemon killed hard leaves its recorder running; stop it before starting a new one."""
+        orphan = read_recorder_pid()
+        if orphan is None:
+            return
+        for sig, wait_sec in ((signal.SIGINT, 5.0), (signal.SIGKILL, 2.0)):
+            try:
+                os.kill(orphan, sig)
+            except OSError:
+                break
+            deadline = time.monotonic() + wait_sec
+            while time.monotonic() < deadline and read_recorder_pid() == orphan:
+                time.sleep(0.1)
+            if read_recorder_pid() != orphan:
+                break
+        pid_file_path().unlink(missing_ok=True)
+
     def start(self) -> int:
         if self.is_running() and self.proc:
             return self.proc.pid
+        self._stop_orphan()
         if not shutil.which("gpu-screen-recorder"):
             raise RuntimeError(
                 "gpu-screen-recorder is not installed. On CachyOS, run: sudo pacman -S gpu-screen-recorder"
             )
         cmd = build_gsr_command(self.cfg, self.staging_dir, resolve_hook_script())
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        log_file = recorder_log_path()
+        if log_file.is_file() and log_file.stat().st_size > 512 * 1024:
+            log_file.write_text("", encoding="utf-8")
+        with log_file.open("ab") as log:
+            log.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} starting: {' '.join(cmd)}\n".encode())
+            log.flush()
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        # A bad flag, missing GPU permission or busy capture target makes gpu-screen-recorder exit right away.
+        deadline = time.monotonic() + 1.2
+        while time.monotonic() < deadline:
+            code = self.proc.poll()
+            if code is not None:
+                self.proc = None
+                detail = read_recorder_log_tail(6, latest_run_only=True) or "no output"
+                raise RuntimeError(f"gpu-screen-recorder exited immediately (code {code}):\n{detail}")
+            time.sleep(0.1)
         pid_file_path().write_text(str(self.proc.pid), encoding="utf-8")
         return self.proc.pid
 

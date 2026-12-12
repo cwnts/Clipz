@@ -7,6 +7,7 @@ import json
 import os
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -15,6 +16,7 @@ import unittest
 import urllib.request
 from pathlib import Path
 
+from clipz import autostart, daemon
 from clipz.autoclip import (
     AutoClipEngine,
     CS2GSIAnalyzer,
@@ -23,6 +25,7 @@ from clipz.autoclip import (
     LogRuleMatcher,
     calculate_pcm16_rms_db,
     generate_cs2_gsi_config,
+    install_cs2_gsi_config,
 )
 from clipz.cli import main as cli_main
 from clipz.config import (
@@ -40,7 +43,13 @@ from clipz.detector import detect_running_steam_game, lookup_steam_app_name
 from clipz.global_shortcuts import portal_trigger
 from clipz.namer import build_clip_path, move_and_name_clip, sanitize_segment
 from clipz.overlay import read_auto_clip_event, write_auto_clip_event
-from clipz.recorder import build_gsr_command, handle_post_save_hook, write_pending_trigger
+from clipz.recorder import (
+    build_gsr_command,
+    handle_post_save_hook,
+    pid_file_path,
+    read_recorder_pid,
+    write_pending_trigger,
+)
 from clipz.tools import (
     compress_for_target_size,
     enforce_storage_quota,
@@ -52,7 +61,7 @@ from clipz.tools import (
 from clipz.webui import create_ui_server
 
 
-def _make_sample_mp4(dest: Path, duration: float = 4.0) -> Path:
+def _make_sample_mp4(dest: Path, duration: float = 4.0, keyint: int = 0) -> Path:
     """Create a real 2-audio-track MP4 using ffmpeg for integration testing."""
     cmd = [
         "ffmpeg",
@@ -77,6 +86,7 @@ def _make_sample_mp4(dest: Path, duration: float = 4.0) -> Path:
         "2:a:0",
         "-c:v",
         "libx264",
+        *(["-g", str(keyint)] if keyint else []),
         "-preset",
         "ultrafast",
         "-pix_fmt",
@@ -239,13 +249,27 @@ class TestClipz(unittest.TestCase):
 
     def test_autoclip_analyzers_and_audio_rms(self) -> None:
         cs2 = CS2GSIAnalyzer(min_multikill=3)
-        self.assertIsNone(cs2.inspect({"player": {"state": {"round_kills": 2}}}))
-        ev = cs2.inspect({"provider": {"name": "Counter-Strike 2"}, "player": {"state": {"round_kills": 3}}})
-        self.assertEqual(ev, ("Counter-Strike 2", "TripleKill"))
-        # Duplicate 3k payload shouldn't re-trigger
-        self.assertIsNone(cs2.inspect({"provider": {"name": "Counter-Strike 2"}, "player": {"state": {"round_kills": 3}}}))
-        ev5 = cs2.inspect({"provider": {"name": "Counter-Strike 2"}, "player": {"state": {"round_kills": 5}}})
-        self.assertEqual(ev5, ("Counter-Strike 2", "Ace"))
+
+        def payload(kills: int, phase: str = "live") -> dict:
+            return {
+                "provider": {"name": "Counter-Strike 2"},
+                "round": {"phase": phase},
+                "player": {"state": {"round_kills": kills}},
+            }
+
+        # Kills during the round produce nothing; one event arrives when the round ends.
+        self.assertIsNone(cs2.inspect(payload(2), now=100.0))
+        self.assertIsNone(cs2.inspect(payload(3), now=110.0))
+        self.assertIsNone(cs2.inspect(payload(3), now=111.0))
+        self.assertIsNone(cs2.inspect(payload(5), now=120.0))
+        game, label, lookback = cs2.inspect(payload(5, "over"), now=130.0)
+        self.assertEqual((game, label), ("Counter-Strike 2", "Ace"))
+        self.assertAlmostEqual(lookback, 130.0 - 100.0 + 5.0)  # 5 s before the round's first kill
+        self.assertIsNone(cs2.inspect(payload(5, "over"), now=131.0), "one clip per round")
+        # Next round: a quiet round makes no clip.
+        self.assertIsNone(cs2.inspect(payload(0, "freezetime"), now=150.0))
+        self.assertIsNone(cs2.inspect(payload(1), now=160.0))
+        self.assertIsNone(cs2.inspect(payload(1, "over"), now=170.0))
 
         dota = Dota2GSIAnalyzer()
         self.assertEqual(dota.inspect({"player": {"kill_streak": 3}}), ("Dota 2", "KillingSpree"))
@@ -300,7 +324,7 @@ class TestClipz(unittest.TestCase):
         fired: list[tuple[str, str]] = []
         done = threading.Event()
 
-        def on_trig(game: str, label: str) -> None:
+        def on_trig(game: str, label: str, _lookback: float | None = None) -> None:
             fired.append((game, label))
             if len(fired) >= 2:
                 done.set()
@@ -312,11 +336,21 @@ class TestClipz(unittest.TestCase):
             # 1. Trigger via GSI HTTP POST
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/gsi",
-                data=json.dumps({"provider": {"name": "Counter-Strike 2"}, "player": {"state": {"round_kills": 4}}}).encode(),
+                data=json.dumps({"provider": {"name": "Counter-Strike 2"}, "round": {"phase": "live"}, "player": {"state": {"round_kills": 4}}}).encode(),
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+            time.sleep(0.2)
+            self.assertEqual(fired, [], "nothing is clipped until the round ends")
+            end_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/gsi",
+                data=json.dumps({"provider": {"name": "Counter-Strike 2"}, "round": {"phase": "over"}, "player": {"state": {"round_kills": 4}}}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(end_req, timeout=3) as resp:
                 self.assertEqual(resp.status, 200)
 
             # 2. Trigger via appended log line
@@ -417,6 +451,278 @@ class TestClipz(unittest.TestCase):
         gsi_dir = self.root / "csgo_cfg"
         self.assertEqual(cli_main(["cs2-gsi-install", "--csgo-cfg-dir", str(gsi_dir)]), 0)
         self.assertTrue((gsi_dir / "gamestate_integration_clipz.cfg").is_file())
+
+    # ------------------------------------------------------------------ v1.2 behaviour
+
+    def test_recorder_pid_must_really_be_gpu_screen_recorder(self) -> None:
+        pid_file_path().write_text(str(os.getpid()), encoding="utf-8")
+        self.assertIsNone(read_recorder_pid(), "an unrelated live PID must never be signalled")
+        pid_file_path().write_text("999999999", encoding="utf-8")
+        self.assertIsNone(read_recorder_pid())
+
+        fake = subprocess.Popen(["gpu-screen-recorder", "30"], executable="/bin/sleep")
+        try:
+            pid_file_path().write_text(str(fake.pid), encoding="utf-8")
+            self.assertEqual(read_recorder_pid(), fake.pid)
+        finally:
+            fake.kill()
+            fake.wait()
+        self.assertIsNone(read_recorder_pid())
+
+    def test_cs2_ignores_spectated_players_and_enemy_defuses(self) -> None:
+        cs2 = CS2GSIAnalyzer(min_multikill=3)
+        def payload(kills: int, steamid: str = "111", phase: str = "live", **extra: object) -> dict:
+            return {
+                "provider": {"name": "Counter-Strike 2", "steamid": "111"},
+                "round": {"phase": phase, **extra.pop("round", {})},  # type: ignore[arg-type]
+                "player": {"steamid": steamid, "state": {"round_kills": kills}},
+                **extra,
+            }
+
+        # A spectated player's round never clips.
+        spectating = CS2GSIAnalyzer()
+        self.assertIsNone(spectating.inspect(payload(4, "222"), now=1.0))
+        self.assertIsNone(spectating.inspect(payload(4, "222", "over"), now=9.0))
+
+        # Your own play: 4 kills -> one QuadKill at round end.
+        own = CS2GSIAnalyzer()
+        own.inspect(payload(1), now=10.0)
+        own.inspect(payload(4), now=14.0)
+        self.assertEqual(own.inspect(payload(4, phase="over"), now=20.0)[:2], ("Counter-Strike 2", "QuadKill"))
+
+        # Defuses: enemy/teammate (no attribution to you) never clip; yours does, once, at round end.
+        for bomb in ({}, {"bomb": {"player": "999"}}):
+            other = CS2GSIAnalyzer()
+            other.inspect(payload(0, round={"bomb": "planted"}, **bomb), now=1.0)
+            other.inspect(payload(0, round={"bomb": "defused"}, **bomb), now=5.0)
+            self.assertIsNone(other.inspect(payload(0, phase="over", round={"bomb": "defused"}, **bomb), now=9.0))
+        mine = CS2GSIAnalyzer()
+        mine.inspect(payload(0, round={"bomb": "planted"}), now=1.0)
+        mine.inspect(payload(0, round={"bomb": "defused"}, bomb={"player": "111"}), now=5.0)
+        game, label, lookback = mine.inspect(payload(0, phase="over", round={"bomb": "defused"}, bomb={"player": "111"}), now=9.0)
+        self.assertEqual(label, "BombDefuse")
+        self.assertAlmostEqual(lookback, 9.0 - 5.0 + 5.0)
+        # Garbage payload shapes must not raise
+        self.assertIsNone(CS2GSIAnalyzer().inspect({"provider": [], "player": "x", "round": 3}))
+
+    def test_hook_trims_round_clip_to_requested_length(self) -> None:
+        cfg = load_config()
+        cfg["general"].update(clips_dir=str(self.root / "clips"), notify=False)
+        cfg["naming"]["fallback_game_name"] = "Test"
+        staged = _make_sample_mp4(self.root / "staged.mp4", duration=12.0, keyint=30)  # keyframe every second
+        write_pending_trigger("QuadKill", "Counter-Strike 2", trim_seconds=6.0)
+        result = handle_post_save_hook(staged, "replay", cfg, ClipDatabase())
+        self.assertEqual(result["trigger"], "QuadKill")
+        self.assertAlmostEqual(probe_media(Path(result["filepath"])).duration_sec, 6.0, delta=2.5)
+        self.assertLess(result["duration_sec"], 9.0)
+        self.assertEqual(list((self.root / "clips").rglob(".*trim*")), [])
+
+    def test_gsi_install_replaces_legacy_config(self) -> None:
+        target = self.root / "cfg"
+        target.mkdir()
+        legacy = target / "gamestate_integration_cachyclip.cfg"
+        legacy.write_text("old", encoding="utf-8")
+        out = install_cs2_gsi_config(target, "127.0.0.1", 7421)
+        self.assertTrue(out.is_file())
+        self.assertFalse(legacy.exists())
+        self.assertIn(":7421/gsi", out.read_text(encoding="utf-8"))
+
+    def test_busy_gsi_port_does_not_crash_the_engine(self) -> None:
+        import socket
+
+        with socket.socket() as blocker:
+            blocker.bind(("127.0.0.1", 0))
+            blocker.listen(1)
+            cfg = load_config()
+            cfg["autoclip"]["gsi_port"] = blocker.getsockname()[1]
+            cfg["autoclip"]["log_watchers"] = []
+            engine = AutoClipEngine(cfg, on_trigger=lambda _g, _l: None)
+            engine.start()
+            try:
+                status = engine.status()
+            finally:
+                engine.stop()
+        self.assertFalse(status["gsi"]["listening"])
+        self.assertIn("Cannot listen", status["gsi"]["error"])
+
+    def test_log_created_after_start_is_read_from_the_top(self) -> None:
+        log_file = self.root / "late.log"
+        cfg = load_config()
+        cfg["autoclip"].update(cooldown_seconds=0, post_event_delay_seconds=0, gsi_enabled=False)
+        cfg["autoclip"]["log_watchers"] = [
+            {
+                "name": "Late",
+                "game": "Minecraft",
+                "path": str(log_file),
+                "enabled": True,
+                "rules": [{"label": "Advancement", "pattern": r"made the advancement"}],
+            }
+        ]
+        fired: list[tuple[str, str]] = []
+        done = threading.Event()
+        engine = AutoClipEngine(cfg, on_trigger=lambda g, label: (fired.append((g, label)), done.set()))
+        engine.start()
+        try:
+            time.sleep(0.8)  # the watcher sees the file missing first
+            log_file.write_text("Steve has made the advancement [Stone Age]\n", encoding="utf-8")
+            self.assertTrue(done.wait(timeout=4.0))
+            status = engine.status()
+        finally:
+            engine.stop()
+        self.assertEqual(fired, [("Minecraft", "Advancement")])
+        self.assertEqual(status["watchers"][0]["matches"], 1)
+        self.assertEqual(status["last_event"]["label"], "Advancement")
+
+    def test_daemon_lock_and_process_check(self) -> None:
+        first, second = daemon.DaemonLock(), daemon.DaemonLock()
+        self.assertTrue(first.acquire())
+        self.assertFalse(second.acquire(), "only one daemon may run")
+        first.release()
+        self.assertTrue(second.acquire())
+        second.release()
+
+        self.assertIsNone(daemon.read_daemon_pid())
+        impostor = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "clipz", "daemon"])
+        try:
+            daemon.lock_path().write_text(str(impostor.pid), encoding="utf-8")
+            self.assertEqual(daemon.read_daemon_pid(), impostor.pid)
+            daemon.write_status({"recorder": {"state": "recording"}})
+            status = daemon.read_status()
+            self.assertEqual(
+                status,
+                {"pid": impostor.pid, "recorder": {"state": "starting"}},
+                "a status file written by another PID must be ignored",
+            )
+        finally:
+            impostor.kill()
+            impostor.wait()
+        daemon.lock_path().write_text(str(os.getpid()), encoding="utf-8")
+        self.assertIsNone(daemon.read_daemon_pid(), "a live but unrelated PID is not the daemon")
+
+    def test_status_descriptions(self) -> None:
+        from clipz.ui.status import describe_autoclip, describe_recorder, format_ago, format_duration, live_report
+
+        cfg = load_config()
+        self.assertEqual(describe_recorder(None, cfg)[2], "off")
+        self.assertEqual(describe_recorder(None, cfg, starting=True)[0], "Starting…")
+        running = {
+            "pid": 1,
+            "recorder": {"state": "recording", "running": True, "replay_seconds": 30},
+            "autoclip": {
+                "enabled": True,
+                "gsi": {"enabled": True, "listening": True, "port": 7421, "last_payload_at": 0.0},
+                "watchers": [],
+                "audio": {"enabled": False},
+                "last_event": None,
+            },
+        }
+        headline, detail, kind = describe_recorder(running, cfg)
+        self.assertEqual((headline, kind), ("Recording", "ok"))
+        self.assertIn("30s", detail)
+        headline, detail, kind = describe_autoclip(running, cfg)
+        self.assertEqual((headline, kind), ("Listening", "ok"))
+        self.assertIn("Waiting for CS2", detail)
+        running["autoclip"]["gsi"].update(listening=False, error="Cannot listen on 127.0.0.1:7421 (in use)")
+        self.assertEqual(describe_autoclip(running, cfg)[2], "error")
+        running["recorder"].update(state="error", error="boom\nGPU permission denied")
+        self.assertEqual(describe_recorder(running, cfg)[0:2], ("Recorder error", "GPU permission denied"))
+        self.assertIn("NOT RUNNING", live_report(running, cfg, ["hotkeys off"]))
+        self.assertEqual(format_ago(100.0, now=100.0), "just now")
+        self.assertEqual(format_ago(0.0, now=7300.0), "2h ago")
+        self.assertEqual(format_duration(62.4), "1:02")
+        self.assertEqual(format_duration(3725), "1:02:05")
+
+    def test_autostart_entry(self) -> None:
+        self.assertFalse(autostart.is_enabled())
+        autostart.set_enabled(True)
+        entry = autostart.autostart_path().read_text(encoding="utf-8")
+        self.assertTrue(autostart.is_enabled())
+        self.assertIn("--background", entry)
+        self.assertIn("Type=Application", entry)
+        self.assertEqual(autostart._exec_quote("/opt/my app/clipz"), '"/opt/my app/clipz"')
+        autostart.set_enabled(False)
+        self.assertFalse(autostart.is_enabled())
+
+    def test_legacy_staging_dir_is_migrated(self) -> None:
+        cfg_file = self.root / "legacy.toml"
+        cfg_file.write_text('[general]\nstaging_dir = "~/.cache/cachyclip/staging"\n', encoding="utf-8")
+        cfg = load_config(cfg_file)
+        self.assertEqual(cfg["general"]["staging_dir"], "~/.cache/clipz/staging")
+        self.assertIn("~/.cache/clipz/staging", cfg_file.read_text(encoding="utf-8"))
+        self.assertTrue(cfg["general"]["autostart_replay"])
+
+    def test_hotkey_safety_rules(self) -> None:
+        from clipz.global_shortcuts import global_shortcut_problem, global_shortcut_warning
+
+        for bare in ("Backspace", "\\", "A", "Shift+A", "Space"):
+            self.assertIsNotNone(global_shortcut_problem(bare), bare)
+        for fine in ("Alt+F10", "F9", "Ctrl+Alt+S", "Meta+F", "Print", "Shift+F5", ""):
+            self.assertIsNone(global_shortcut_problem(fine), fine)
+        self.assertIsNotNone(global_shortcut_problem("Ctrl+K, Ctrl+S"))
+        self.assertIsNotNone(global_shortcut_warning("Ctrl+B"))
+        self.assertIsNone(global_shortcut_warning("Alt+F10"))
+        self.assertIsNone(global_shortcut_warning("Backspace"))
+
+    def test_desktop_app_smoke(self) -> None:
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)  # never touch the real desktop's shortcuts
+        try:
+            from PyQt6 import QtGui, QtWidgets
+
+            from clipz.gui import _apply_palette
+            from clipz.theme import build_stylesheet
+            from clipz.ui.assets import ensure_assets
+            from clipz.ui.window import ClipzWindow
+        except ImportError as exc:
+            self.skipTest(f"PyQt6 unavailable: {exc}")
+
+        cfg = load_config()
+        cfg["general"]["autostart_replay"] = False
+        cfg["shortcuts"].update(save_clip="Backspace", global_enabled=True)
+        save_config(cfg)
+        db = ClipDatabase()
+        for index in range(3):
+            clip = self.root / f"clip{index}.mp4"
+            clip.write_bytes(b"x" * 2048)
+            db.add_clip(clip, "Counter-Strike 2", "TripleKill", duration_sec=30.0, size_bytes=2048, width=1920, height=1080)
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        app.setStyle("Fusion")
+        _apply_palette(app, QtGui)
+        app.setStyleSheet(build_stylesheet(ensure_assets()))
+        window = ClipzWindow(QtGui.QIcon())
+        try:
+            window.show()
+            app.processEvents()
+            self.assertEqual(len(window.library_page.grid._cards), 3)
+            window._select_clip(db.list_clips(limit=1)[0])
+            self.assertTrue(window.library_page.inspector.isVisible())
+
+            # Settings round-trip: loading then collecting must not change the configuration.
+            page = window.settings_page
+            collected = page.collect()
+            self.assertEqual(collected["recorder"], window.cfg["recorder"])
+            self.assertEqual(collected["autoclip"], window.cfg["autoclip"])
+            self.assertEqual(collected["shortcuts"]["save_clip"], "Backspace")
+            self.assertFalse(page.is_dirty())
+
+            # A bare key stays in-app only; with no desktop bus the rest report unavailable.
+            self.assertEqual(window.hotkeys.states["save_clip"].status, "inapp")
+
+            # Duplicate shortcuts are rejected before saving.
+            page._shortcut_rows["save_30s"].set_sequence("Backspace")
+            self.assertIsNotNone(page.validate())
+            page._shortcut_rows["save_30s"].set_sequence("Alt+F11")
+            self.assertIsNone(page.validate())
+
+            # Closing hides to the tray (when there is one) without raising; otherwise it quits.
+            window.close()
+            app.processEvents()
+        finally:
+            window._force_quit = True
+            window.close()
+            window.hotkeys.shutdown()
+            window.overlay_window.close()
 
 
 if __name__ == "__main__":

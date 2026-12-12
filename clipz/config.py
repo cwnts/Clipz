@@ -34,6 +34,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_cleanup": True,
         "ui_host": "127.0.0.1",
         "ui_port": 7420,
+        "autostart_replay": True,  # desktop app starts the replay buffer + auto-clipper on launch
+        "close_to_tray": True,
+        "start_minimized": False,
     },
     "recorder": {
         "capture_target": "screen",  # screen | portal | DP-1 | HDMI-A-1 | focused
@@ -245,6 +248,7 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
         raw = tomllib.load(fh)
     cfg = _deep_merge(DEFAULT_CONFIG, raw)
     general = raw.get("general", {})
+    migrated = False
     if isinstance(general, dict) and general.get("clips_dir") == "~/Videos/CachyClip":
         old_clips = expand_path("~/Videos/CachyClip")
         new_clips = expand_path("~/Videos/Clipz")
@@ -252,7 +256,12 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
             if old_clips.exists():
                 old_clips.rename(new_clips)
             cfg["general"]["clips_dir"] = "~/Videos/Clipz"
-            save_config(cfg, target)
+            migrated = True
+    if isinstance(general, dict) and general.get("staging_dir") == "~/.cache/cachyclip/staging":
+        cfg["general"]["staging_dir"] = DEFAULT_CONFIG["general"]["staging_dir"]
+        migrated = True
+    if migrated:
+        save_config(cfg, target)
     return cfg
 
 

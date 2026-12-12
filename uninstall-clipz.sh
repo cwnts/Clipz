@@ -10,6 +10,7 @@ rm -f "${PREFIX}/bin/clipz" "${PREFIX}/bin/clipz-app" "${PREFIX}/bin/clipz-hook"
 rm -rf "${PREFIX}/lib/clipz"
 rm -f "${HOME}/.config/systemd/user/clipz.service"
 rm -f "${HOME}/.local/share/applications/clipz.desktop"
+rm -f "${XDG_CONFIG_HOME:-${HOME}/.config}/autostart/clipz.desktop"
 rm -f "${HOME}/.local/share/icons/hicolor/scalable/apps/clipz.svg"
 rm -f "${HOME}/.local/share/color-schemes/ClipzCrimson.colors"
 

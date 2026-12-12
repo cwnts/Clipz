@@ -206,6 +206,14 @@ class ClipDatabase:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def fingerprint(self) -> tuple[int, int, int]:
+        """(clip count, newest id, total bytes): changes whenever a clip is added, removed or resized."""
+        with closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS newest, COALESCE(SUM(size_bytes), 0) AS bytes FROM clips"
+            ).fetchone()
+        return (int(row["n"]), int(row["newest"]), int(row["bytes"]))
+
     def total_storage_bytes(self) -> int:
         with closing(self._connect()) as conn, conn:
             row = conn.execute("SELECT COALESCE(SUM(size_bytes), 0) AS total FROM clips").fetchone()

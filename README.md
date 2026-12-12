@@ -5,16 +5,20 @@ All the core clipping, auto-clipping, auto-naming, and editing tools you want fr
 
 ## Why It's So Lightweight
 - **GPU-only capture**: Uses [`gpu-screen-recorder`](https://git.dec05eba.com/gpu-screen-recorder/about/) (in Arch `extra` / CachyOS `cachyos-extra-v3`) for zero-copy NVENC/VAAPI/AMF replay buffering directly in RAM.
-- **Zero third-party Python packages**: 100% Python 3.11+ standard library (`tomllib`, `sqlite3`, `http.server`). Never breaks on Arch/CachyOS rolling updates.
-- **Local-only UI (`127.0.0.1:7420`)**: Fast dark-mode clip library and editor served locally with zero external JS/CSS frameworks.
+- **Native Qt6 desktop app**: a fast dark-mode library, editor and settings UI (`clipz-app`) with a system-tray mode, written against PyQt6 and nothing else.
+- **No other Python packages**: the daemon, CLI and auto-clip engine are 100% standard library (`tomllib`, `sqlite3`, `http.server`).
+- **Optional local web UI (`127.0.0.1:7420`)** with zero external JS/CSS.
 
 ## Features
 - **Instant Replay Buffer**: Save the last 10s, 30s, 60s, 5m, or 10m with a single hotkey, plus continuous recording toggle and instant GPU screenshots.
-- **Auto-Clipping Engine**:
-  - **CS2 & Dota 2 Game State Integration (GSI)** on `127.0.0.1:7421` (auto-clips triple kills, quad kills, aces, bomb defuses, kill streaks).
-  - **Game Log Regex Watcher** (Minecraft advancements/challenges, CS2 console, TF2, or any custom game log).
-  - **Optional PipeWire Audio Spike Trigger** (auto-clips hype reactions above a configurable dB threshold).
-  - Configurable post-event delay (captures the reaction/aftermath) and cooldown protection. Automatic clips require a supported event source to be configured and the replay buffer to be running; Clipz does not infer highlights from arbitrary gameplay.
+- **Starts itself**: opening the desktop app starts the replay buffer and auto-clipper (configurable), and it can launch at login straight into the tray.
+- **Auto-Clipping Engine** (needs a supported event source; Clipz never guesses highlights from arbitrary gameplay):
+  - **Counter-Strike 2 Game State Integration (GSI)** on `127.0.0.1:7421`: triple kills, quad kills and aces, as **one clip per round** that starts 5 seconds before your first kill and ends when the round ends. Your own bomb defuses count only when CS2 confirms you made them. Only *your* play counts; spectated players are ignored. One-click config install in Settings.
+  - **Dota 2 GSI** kill streaks through the same listener (Dota needs its own `gamestate_integration_*.cfg`, not installed automatically).
+  - **Game Log Regex Watcher** (Minecraft advancements/challenges, or any game that writes a log).
+  - **Optional PipeWire Audio Spike Trigger** (clips hype reactions above a configurable dB threshold; works in any game).
+  - Configurable post-event delay (captures the reaction/aftermath) and cooldown protection.
+  - The **Library** page shows which sources are live and what they are waiting for; **Diagnostics** shows the detail.
 - **Auto-Naming & Per-Game Folders**:
   - Detects active games via Steam/Proton `/proc` (`SteamAppId` + local `appmanifest_*.acf`), Hyprland, Sway, KDE Plasma, and X11.
   - Renames and organizes clips automatically, e.g. `~/Videos/Clipz/Counter-Strike_2/Counter-Strike_2_TripleKill_2026-12-02_21-14-08.mp4`.
@@ -28,27 +32,35 @@ All the core clipping, auto-clipping, auto-naming, and editing tools you want fr
 
 ## Quick Install on CachyOS
 
-### Option 1: Install the Native CachyOS Package Directly (Recommended)
+### Option 1: Build and install the package (Recommended)
 ```bash
-sudo pacman -U clipz-1.1.2-1-any.pkg.tar.zst
-systemctl --user enable --now clipz.service
+makepkg -si
+systemctl --user enable --now clipz.service   # optional: replay buffer without the app open
 ```
 Launch **Clipz** from your KDE Plasma Application Launcher (or run `clipz-app`).  
 An optional matching **Clipz Crimson (Black & Dark Red)** KDE Plasma system color scheme is also installed under **System Settings → Colors & Themes → Colors**.
 
-### Option 2: One-Command User Install
+### Option 2: Install a prebuilt package
+```bash
+sudo pacman -U clipz-1.2.1-1-any.pkg.tar.zst
+```
+
+### Option 3: One-command user install (no package)
 ```bash
 ./install-clipz.sh
-systemctl --user enable --now clipz.service
 ```
+This installs into `~/.local`. If an older system package is also installed, remove it (`sudo pacman -R clipz`) so the old launcher doesn't shadow the new one.
 
-### Option 3: Build a Native Arch/CachyOS Package (`makepkg`)
-```bash
-makepkg -si
-systemctl --user enable --now clipz.service
-```
+## Hotkeys
 
-## Global Hotkey Setup
+Clipz has two kinds of keyboard shortcuts, both editable in **Settings → Shortcuts**:
+
+- **In-app shortcuts** work whenever a Clipz window has focus. Any key works, including bare keys.
+- **System-wide hotkeys** work while a game has focus. Turn on **Enable system-wide hotkeys** and keep Clipz running (it lives in the tray when you close the window). To avoid breaking typing everywhere, a system-wide hotkey needs `Ctrl`, `Alt` or `Meta`, or must be an F-key. Bare keys such as `Backspace` stay in-app only, and Settings tells you which is which.
+  - **KDE Plasma**: Clipz assigns the keys in KDE directly (no manual step) and reports conflicts, for example if `Meta+L` is already Lock Session.
+  - **Other desktops (GNOME, Hyprland, …)**: uses the XDG GlobalShortcuts portal, which needs the optional `python-dbus` and `python-gobject` packages; your desktop may ask you to confirm the keys.
+
+You can also skip the app entirely and bind the CLI in your compositor:
 
 ### Hyprland (`~/.config/hypr/hyprland.conf`)
 ```ini
@@ -59,7 +71,7 @@ bind = ALT, F8,  exec, clipz bookmark
 bind = ALT, F7,  exec, clipz screenshot
 ```
 
-### KDE Plasma 6
+### KDE Plasma 6 (without the app)
 Open **System Settings → Keyboard → Shortcuts → Add New → Command**:
 - `clipz save` → `Alt+F10`
 - `clipz save --seconds 30` → `Alt+F11`
@@ -74,16 +86,22 @@ bindsym Mod1+F9  exec clipz record-toggle
 bindsym Mod1+F8  exec clipz bookmark
 ```
 
+These CLI commands need the replay buffer running (start it from the app, or enable the `clipz.service` user unit).
+
 ## Enable CS2 Auto-Clipping (GSI)
+Open **Settings → Auto-clip → Install CS2 config** (the folder is found through your Steam libraries), or run:
 ```bash
 clipz cs2-gsi-install
 ```
-This drops `gamestate_integration_clipz.cfg` into your CS2 `cfg` directory pointing to `http://127.0.0.1:7421/gsi`.
+Then restart CS2 once. The config points CS2 at `http://127.0.0.1:7421/gsi`, and the Library's **Auto-clip** card changes from *Waiting for CS2…* to showing your last auto-clip once data arrives.
+
+If nothing is clipped: check that the replay buffer is **Recording** (sidebar), that the Auto-clip card says *Listening*, and look at **Diagnostics** for the exact state of each source.
 
 ## Useful CLI Commands
 ```bash
+clipz app --background                          # Launch the desktop app minimized to the tray
 clipz doctor                                    # Verify CachyOS setup & print hotkeys
-clipz ui --open                                 # Open local clip library (http://127.0.0.1:7420)
+clipz ui --open                                 # Open the local web library (http://127.0.0.1:7420)
 clipz list                                      # List saved clips
 clipz trim clip.mp4 --start 5 --end 20          # Fast lossless trim
 clipz compress clip.mp4 --target-mb 10          # Compress under 10 MB for Discord
@@ -93,9 +111,9 @@ clipz cleanup --dry-run                         # Preview storage quota cleanup
 ```
 
 ## Configuration
-Edit `~/.config/clipz/config.toml` (or use the Settings button in `http://127.0.0.1:7420`).  
-Tip: Set `only_record_when_gaming = true` under `[recorder]` if you want the replay buffer to automatically pause when no game is running.
+Everything is in the desktop app's **Settings** page (capture, library, auto-clipping, game bar, shortcuts, startup), or edit `~/.config/clipz/config.toml`.  
+Capture and auto-clip changes restart the background engine automatically when you save. Tip: enable **Only record while a game is running** to pause the buffer on the desktop.
 
-The desktop app has a dedicated **Settings** page for capture, storage, notifications, auto-clipping, and editable keyboard shortcuts. Auto-clipping settings include GSI event thresholds, per-game log watchers and regex rules, and audio trigger source/sensitivity. The CS2 GSI installer uses the configured listener address, port, and selected game `cfg` folder. Restart the replay buffer after changing capture or auto-clipping settings so the background engine reloads them. Enable **system-wide hotkeys** there to register shortcuts with the desktop's GlobalShortcuts portal; the desktop may ask you to approve them. On Arch-based systems, this option needs the optional `python-dbus` and `python-gobject` packages. This is the supported Wayland-friendly option for using Clipz shortcuts while a game has focus.
+The recorder's own output is kept in `~/.cache/clipz/recorder.log` and shown on the Diagnostics page.
 
-The **floating game bar** shows replay-buffer status, surfaces auto-clip detections, and provides quick save/screenshot controls. Toggle it from the sidebar or with the configurable `Alt+F6` shortcut. Its position and startup visibility are configurable in Settings. It is a compositor-managed desktop window, not an injected Steam/Discord-style overlay; it may not appear over exclusive-fullscreen games. Borderless/windowed mode and approved system-wide hotkeys provide the most reliable in-game workflow.
+The **game bar** shows replay-buffer status, surfaces auto-clip detections, and provides quick save/screenshot controls. Toggle it from the sidebar or with the configurable `Alt+F6` shortcut. It is a compositor-managed desktop window, not an injected Steam/Discord-style overlay; it may not appear over exclusive-fullscreen games, and Wayland compositors may ignore its configured corner. Borderless/windowed mode and system-wide hotkeys provide the most reliable in-game workflow.

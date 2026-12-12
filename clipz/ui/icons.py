@@ -1,0 +1,87 @@
+"""Stroke icon set rendered from inline SVG so the UI stays crisp on any display scale."""
+
+from __future__ import annotations
+
+from PyQt6 import QtCore, QtGui, QtSvg
+
+# 24x24 viewBox bodies; stroke/fill colors are applied by the wrapper in `_svg`.
+_BODIES: dict[str, str] = {
+    "library": '<rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/>'
+    '<rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/>',
+    "settings": '<path d="M4 6h8M16 6h4M4 12h3M11 12h9M4 18h9M17 18h3"/>'
+    '<circle cx="14" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="15" cy="18" r="2"/>',
+    "pulse": '<path d="M3 12h4l3-7 4 14 3-7h4"/>',
+    "record": '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5" fill="currentColor"/>',
+    "play": '<path d="M7 4.5v15l12-7.5z" fill="currentColor"/>',
+    "save": '<path d="M12 3v12M7 10.5l5 5 5-5M4 20h16"/>',
+    "camera": '<rect x="3" y="7" width="18" height="13" rx="3"/><circle cx="12" cy="13.5" r="3.5"/><path d="M8.5 7l1.5-3h4l1.5 3"/>',
+    "star": '<path d="M12 3l2.7 5.8 6.3.7-4.7 4.3 1.3 6.2L12 16.8 6.4 20l1.3-6.2L3 9.5l6.3-.7z"/>',
+    "star_filled": '<path d="M12 3l2.7 5.8 6.3.7-4.7 4.3 1.3 6.2L12 16.8 6.4 20l1.3-6.2L3 9.5l6.3-.7z" fill="currentColor"/>',
+    "trash": '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>',
+    "folder": '<path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2.5h8.5A1.5 1.5 0 0 1 21 9v9.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z"/>',
+    "scissors": '<circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M8.5 7.8L20 18M8.5 16.2L20 6"/>',
+    "search": '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>',
+    "refresh": '<path d="M20 11a8 8 0 1 0-2.3 6.1"/><path d="M20 4v7h-7"/>',
+    "bolt": '<path d="M13 2.5L4.5 13.5H11l-1 8 8.5-11H12z"/>',
+    "keyboard": '<rect x="2.5" y="6" width="19" height="12" rx="3"/><path d="M6.5 10h.01M10 10h.01M14 10h.01M17.5 10h.01M7.5 14h9"/>',
+    "drive": '<rect x="3" y="13" width="18" height="7" rx="2.5"/><path d="M5.5 13L8 4.5h8l2.5 8.5"/><path d="M7 16.5h.01"/>',
+    "gamepad": '<rect x="2" y="7.5" width="20" height="11" rx="5.5"/><path d="M7 10.5v5M4.5 13h5"/><path d="M15.5 12h.01M18 14h.01"/>',
+    "video": '<rect x="2.5" y="6" width="13" height="12" rx="3"/><path d="M15.5 10.5l6-3v9l-6-3z"/>',
+    "check": '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+    "alert": '<path d="M12 3.5l9.5 16.5h-19z"/><path d="M12 10v4.5M12 17.5h.01"/>',
+    "x": '<path d="M6 6l12 12M18 6L6 18"/>',
+    "bookmark": '<path d="M6.5 3.5h11v17l-5.5-4-5.5 4z"/>',
+    "bell": '<path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.8 2H4.2z"/><path d="M10 21h4"/>',
+    "mic": '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/>',
+    "power": '<path d="M12 3v9"/><path d="M6.4 6.8a8 8 0 1 0 11.2 0"/>',
+    "film": '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 4v16M16 4v16M3 9h5M3 15h5M16 9h5M16 15h5"/>',
+    "monitor": '<rect x="3" y="4" width="18" height="12" rx="2.5"/><path d="M9 20h6M12 16v4"/>',
+    "tag": '<path d="M3.5 12.5V4.5h8l9 9-8 8z"/><circle cx="8" cy="9" r="1.2"/>',
+    "wave": '<path d="M3 12h2M7 8v8M11 5v14M15 9v6M19 7v10M22 12h-1"/>',
+}
+
+_cache: dict[tuple[str, str, int, float, float], QtGui.QPixmap] = {}
+
+
+def _svg(name: str, color: str, stroke: float) -> bytes:
+    body = _BODIES[name].replace("currentColor", color)
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{color}" '
+        f'stroke-width="{stroke}" stroke-linecap="round" stroke-linejoin="round">{body}</svg>'
+    ).encode("utf-8")
+
+
+def _device_ratio() -> float:
+    screen = QtGui.QGuiApplication.primaryScreen()
+    return max(1.0, float(screen.devicePixelRatio())) if screen else 1.0
+
+
+def pixmap(name: str, color: str = "#a3a3b0", size: int = 20, stroke: float = 1.9) -> QtGui.QPixmap:
+    ratio = _device_ratio()
+    key = (name, color, size, ratio, stroke)
+    cached = _cache.get(key)
+    if cached is not None:
+        return cached
+    side = max(1, round(size * ratio))
+    image = QtGui.QImage(side, side, QtGui.QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(QtCore.Qt.GlobalColor.transparent)
+    if name in _BODIES:
+        renderer = QtSvg.QSvgRenderer(_svg(name, color, stroke))
+        painter = QtGui.QPainter(image)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        renderer.render(painter, QtCore.QRectF(0, 0, side, side))
+        painter.end()
+    result = QtGui.QPixmap.fromImage(image)
+    result.setDevicePixelRatio(ratio)
+    _cache[key] = result
+    return result
+
+
+def icon(name: str, color: str = "#a3a3b0", size: int = 20, checked_color: str | None = None) -> QtGui.QIcon:
+    """A QIcon with a muted disabled variant and, optionally, a distinct checked (selected) color."""
+    result = QtGui.QIcon()
+    result.addPixmap(pixmap(name, color, size), QtGui.QIcon.Mode.Normal, QtGui.QIcon.State.Off)
+    result.addPixmap(pixmap(name, "#4a4a55", size), QtGui.QIcon.Mode.Disabled, QtGui.QIcon.State.Off)
+    if checked_color:
+        result.addPixmap(pixmap(name, checked_color, size), QtGui.QIcon.Mode.Normal, QtGui.QIcon.State.On)
+    return result
