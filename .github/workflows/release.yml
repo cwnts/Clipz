@@ -6,8 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build for (for example v2.0.0)"
-        required: true
+        description: "Existing release tag to build and upload for (for example v2.0.0). Leave empty for a dry run that builds and tests but uploads nothing."
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -21,12 +22,12 @@ jobs:
       PYTHONUTF8: "1"
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
-      - name: Check out the release tag
+      - name: Check out the release tag (or the dispatched commit for a dry run)
         shell: bash
         run: |
           git init -q .
           git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
-          git fetch -q --depth 1 origin "refs/tags/$TAG"
+          if [ -n "$TAG" ]; then git fetch -q --depth 1 origin "refs/tags/$TAG"; else git fetch -q --depth 1 origin "${{ github.sha }}"; fi
           git checkout -q FETCH_HEAD
 
       - name: Python packages
@@ -96,6 +97,7 @@ jobs:
           Get-ChildItem dist
 
       - name: Upload to the release
+        if: env.TAG != ''
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
