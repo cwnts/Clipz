@@ -318,6 +318,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     from . import sysinfo
 
+    sysinfo.setup_console()
     sysinfo.setup_bundled_tools()
     parser = build_parser()
     args = parser.parse_args(argv)

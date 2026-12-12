@@ -24,6 +24,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 def launch_desktop_app(argv: list[str] | None = None) -> int:
     """Launch the Clipz desktop application with system-tray integration."""
     args = _parse_args(sys.argv[1:] if argv is None else argv)
+    sysinfo.setup_console()
     sysinfo.setup_bundled_tools()
     try:
         from PyQt6 import QtCore, QtGui, QtNetwork, QtWidgets

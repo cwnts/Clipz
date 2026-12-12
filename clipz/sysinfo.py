@@ -34,6 +34,17 @@ def resource_dir() -> Path:
     return Path(getattr(sys, "_MEIPASS", "")) if is_frozen() and getattr(sys, "_MEIPASS", "") else install_dir()
 
 
+def setup_console() -> None:
+    """Never crash on characters the console can't show (the Windows console is cp1252 by default)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def setup_bundled_tools() -> None:
     """Put a bundled ffmpeg (next to the Windows executable) first on PATH so every subprocess finds it."""
     candidates = [install_dir() / "ffmpeg", install_dir() / "ffmpeg" / "bin", install_dir() / "bin"]
