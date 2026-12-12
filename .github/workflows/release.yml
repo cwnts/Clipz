@@ -83,8 +83,15 @@ jobs:
           Start-Sleep -Seconds 12
           $log = Join-Path $env:LOCALAPPDATA "Clipz\cache\clipz.log"
           if (Test-Path $log) { Write-Host "----- clipz.log -----"; Get-Content $log; Write-Host "---------------------" }
+          foreach ($f in @("Clipz\run\daemon_status.json", "Clipz\cache\recorder.log", "Clipz\cache\daemon.log")) {
+            $path = Join-Path $env:LOCALAPPDATA $f
+            Write-Host "----- $f -----"
+            if (Test-Path $path) { Get-Content $path -Tail 25 } else { Write-Host "(missing)" }
+          }
           if ($app.HasExited) { throw "Clipz.exe exited early with code $($app.ExitCode)" }
           Stop-Process -Id $app.Id -Force
+          & dist\Clipz\clipz-cli.exe games
+          Start-Sleep -Seconds 4
 
       - name: Portable zip
         shell: pwsh
