@@ -148,6 +148,11 @@ class ClipDatabase:
             row = conn.execute("SELECT * FROM clips WHERE id = ?", (clip_id,)).fetchone()
         return dict(row) if row else None
 
+    def get_clip_by_path(self, filepath: Path) -> dict[str, Any] | None:
+        with closing(self._connect()) as conn, conn:
+            row = conn.execute("SELECT * FROM clips WHERE filepath = ?", (str(filepath.resolve()),)).fetchone()
+        return dict(row) if row else None
+
     def update_clip(
         self,
         clip_id: int,

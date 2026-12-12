@@ -223,6 +223,12 @@ QFrame#toolPanel {
     border-radius: 12px;
 }
 
+QFrame#videoFrame {
+    background-color: #000000;
+    border: 1px solid $border;
+    border-radius: 14px;
+}
+
 QFrame#footerBar {
     background-color: $bg_sidebar;
     border-top: 1px solid $border_soft;

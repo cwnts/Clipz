@@ -14,6 +14,7 @@ import time
 import tomllib
 import unittest
 import urllib.request
+from unittest.mock import patch
 from pathlib import Path
 
 from clipz import autostart, daemon
@@ -262,9 +263,10 @@ class TestClipz(unittest.TestCase):
         self.assertIsNone(cs2.inspect(payload(3), now=110.0))
         self.assertIsNone(cs2.inspect(payload(3), now=111.0))
         self.assertIsNone(cs2.inspect(payload(5), now=120.0))
-        game, label, lookback = cs2.inspect(payload(5, "over"), now=130.0)
+        game, label, start, end = cs2.inspect(payload(5, "over"), now=130.0)
         self.assertEqual((game, label), ("Counter-Strike 2", "Ace"))
-        self.assertAlmostEqual(lookback, 130.0 - 100.0 + 5.0)  # 5 s before the round's first kill
+        self.assertAlmostEqual(start, 100.0 - 5.0)  # 5 s before the round's first kill
+        self.assertAlmostEqual(end, 120.0 + 5.0)  # 5 s after the last kill, not the end of the round
         self.assertIsNone(cs2.inspect(payload(5, "over"), now=131.0), "one clip per round")
         # Next round: a quiet round makes no clip.
         self.assertIsNone(cs2.inspect(payload(0, "freezetime"), now=150.0))
@@ -324,12 +326,15 @@ class TestClipz(unittest.TestCase):
         fired: list[tuple[str, str]] = []
         done = threading.Event()
 
-        def on_trig(game: str, label: str, _lookback: float | None = None) -> None:
+        def on_trig(game: str, label: str, _lookback: float | None = None, _tail: float | None = None) -> None:
             fired.append((game, label))
             if len(fired) >= 2:
                 done.set()
 
         engine = AutoClipEngine(cfg, on_trigger=on_trig)
+        post_roll = patch.object(CS2GSIAnalyzer, "POST_ROLL", 0.0)  # don't wait out the 5 s tail in a unit test
+        post_roll.start()
+        self.addCleanup(post_roll.stop)
         engine.start()
         try:
             time.sleep(0.3)
@@ -499,9 +504,9 @@ class TestClipz(unittest.TestCase):
         mine = CS2GSIAnalyzer()
         mine.inspect(payload(0, round={"bomb": "planted"}), now=1.0)
         mine.inspect(payload(0, round={"bomb": "defused"}, bomb={"player": "111"}), now=5.0)
-        game, label, lookback = mine.inspect(payload(0, phase="over", round={"bomb": "defused"}, bomb={"player": "111"}), now=9.0)
+        game, label, start, end = mine.inspect(payload(0, phase="over", round={"bomb": "defused"}, bomb={"player": "111"}), now=9.0)
         self.assertEqual(label, "BombDefuse")
-        self.assertAlmostEqual(lookback, 9.0 - 5.0 + 5.0)
+        self.assertEqual((start, end), (0.0, 10.0))  # defuse at t=5: 5 s either side
         # Garbage payload shapes must not raise
         self.assertIsNone(CS2GSIAnalyzer().inspect({"provider": [], "player": "x", "round": 3}))
 
@@ -510,11 +515,10 @@ class TestClipz(unittest.TestCase):
         cfg["general"].update(clips_dir=str(self.root / "clips"), notify=False)
         cfg["naming"]["fallback_game_name"] = "Test"
         staged = _make_sample_mp4(self.root / "staged.mp4", duration=12.0, keyint=30)  # keyframe every second
-        write_pending_trigger("QuadKill", "Counter-Strike 2", trim_seconds=6.0)
+        write_pending_trigger("QuadKill", "Counter-Strike 2", trim_seconds=9.0, trim_tail=2.0)  # [3s, 10s] of 12s
         result = handle_post_save_hook(staged, "replay", cfg, ClipDatabase())
         self.assertEqual(result["trigger"], "QuadKill")
-        self.assertAlmostEqual(probe_media(Path(result["filepath"])).duration_sec, 6.0, delta=2.5)
-        self.assertLess(result["duration_sec"], 9.0)
+        self.assertAlmostEqual(probe_media(Path(result["filepath"])).duration_sec, 7.0, delta=1.5)
         self.assertEqual(list((self.root / "clips").rglob(".*trim*")), [])
 
     def test_gsi_install_replaces_legacy_config(self) -> None:
@@ -682,9 +686,8 @@ class TestClipz(unittest.TestCase):
         save_config(cfg)
         db = ClipDatabase()
         for index in range(3):
-            clip = self.root / f"clip{index}.mp4"
-            clip.write_bytes(b"x" * 2048)
-            db.add_clip(clip, "Counter-Strike 2", "TripleKill", duration_sec=30.0, size_bytes=2048, width=1920, height=1080)
+            clip = _make_sample_mp4(self.root / f"clip{index}.mp4", duration=3.0, keyint=30)
+            db.add_clip(clip, "Counter-Strike 2", "TripleKill", duration_sec=3.0, size_bytes=clip.stat().st_size, width=640, height=360, fps=30.0)
 
         app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         app.setStyle("Fusion")
@@ -695,8 +698,31 @@ class TestClipz(unittest.TestCase):
             window.show()
             app.processEvents()
             self.assertEqual(len(window.library_page.grid._cards), 3)
-            window._select_clip(db.list_clips(limit=1)[0])
-            self.assertTrue(window.library_page.inspector.isVisible())
+            # Opening a clip switches to the Editor tab and loads it, with the selection spanning the whole clip.
+            newest = db.list_clips(limit=1)[0]
+            window._open_in_editor(newest, autoplay=False)
+            app.processEvents()
+            self.assertEqual(window.stack.currentWidget(), window.editor_page)
+            editor = window.editor_page
+            self.assertEqual(int(editor.current_clip()["id"]), int(newest["id"]))
+            self.assertEqual(editor.timeline.selection(), (0.0, 3.0))
+            editor.timeline.set_range(1.0, 2.0)
+            editor._sync_spins()
+            self.assertAlmostEqual(editor.spin_end.value(), 2.0)
+            editor.spin_start.setValue(0.5)
+            self.assertEqual(editor.timeline.selection(), (0.5, 2.0))
+            self.assertEqual(editor.chooser.count(), 3)
+            self.assertEqual(window.library_page.grid._cards[0].property("selected"), "true")
+
+            # Leaving the editor must not leave the clip playing.
+            window._show_page(0)
+            self.assertFalse(editor.is_playing())
+
+            # Deleting the open clip unloads it and returns to the library.
+            window._open_in_editor(newest, autoplay=False)
+            window._clip_gone()
+            self.assertEqual(window.stack.currentIndex(), 0)
+            self.assertIsNone(editor.current_clip())
 
             # Settings round-trip: loading then collecting must not change the configuration.
             page = window.settings_page

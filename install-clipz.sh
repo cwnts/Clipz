@@ -12,9 +12,9 @@ COLOR_DIR="${HOME}/.local/share/color-schemes"
 
 echo "==> Installing Clipz dependencies via pacman (CachyOS / Arch)..."
 if command -v pacman >/dev/null 2>&1; then
-    sudo -A pacman -S --needed --noconfirm gpu-screen-recorder ffmpeg libnotify python python-pyqt6 qt6-svg
+    sudo -A pacman -S --needed --noconfirm gpu-screen-recorder ffmpeg libnotify python python-pyqt6 qt6-svg qt6-multimedia qt6-multimedia-ffmpeg
 else
-    echo "Warning: pacman not found. Install gpu-screen-recorder, ffmpeg, libnotify, python, and python-pyqt6 qt6-svg manually."
+    echo "Warning: pacman not found. Install gpu-screen-recorder, ffmpeg, libnotify, python, and python-pyqt6 qt6-svg qt6-multimedia qt6-multimedia-ffmpeg manually."
 fi
 
 echo "==> Installing Clipz Desktop App into ${PREFIX}..."
@@ -39,7 +39,7 @@ if command -v update-desktop-database >/dev/null 2>&1; then
 fi
 
 echo ""
-echo "==> Clipz 1.2.1 installed! Launch 'Clipz' from your KDE Application Launcher or run:"
+echo "==> Clipz 1.3.0 installed! Launch 'Clipz' from your KDE Application Launcher or run:"
 echo "  clipz-app"
 echo "Enable background replay buffer on login:"
 echo "  systemctl --user enable --now clipz.service"

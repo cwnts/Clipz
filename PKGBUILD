@@ -1,13 +1,13 @@
 # Maintainer: Clipz Local Packaging
 pkgname=clipz
-pkgver=1.2.1
+pkgver=1.3.0
 pkgrel=1
 pkgdesc="Clipz - lightweight local-only game clipping app for CachyOS"
 arch=('any')
 license=('MIT')
 conflicts=('cachyclip')
 replaces=('cachyclip')
-depends=('python>=3.11' 'python-pyqt6' 'qt6-svg' 'gpu-screen-recorder' 'ffmpeg' 'libnotify')
+depends=('python>=3.11' 'python-pyqt6' 'qt6-svg' 'qt6-multimedia' 'qt6-multimedia-ffmpeg' 'gpu-screen-recorder' 'ffmpeg' 'libnotify')
 optdepends=(
     'pipewire: audio spike auto-clipping via pw-record'
     'kdotool: active window detection on KDE Plasma Wayland'

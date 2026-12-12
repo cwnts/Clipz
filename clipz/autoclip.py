@@ -50,11 +50,12 @@ class CS2GSIAnalyzer:
     """Stateful analyzer for Counter-Strike 2 Game State Integration JSON payloads.
 
     One highlight per round: kills (and your own bomb defuse) are tracked while the round plays, and a single
-    event is produced when the round ends. It carries how many seconds back the clip must reach so that it starts
-    PRE_ROLL seconds before the round's first kill.
+    event is produced when the round ends. Its clip window runs from PRE_ROLL seconds before the round's first
+    event to POST_ROLL seconds after its last one.
     """
 
     PRE_ROLL = 5.0
+    POST_ROLL = 5.0
 
     def __init__(self, min_multikill: int = 3, clip_defuse: bool = True) -> None:
         self.min_multikill = max(2, min_multikill)
@@ -68,26 +69,32 @@ class CS2GSIAnalyzer:
     def _reset_round(self) -> None:
         self._kills = 0
         self._first_kill_at: float | None = None
+        self._last_kill_at: float | None = None
         self._defused_at: float | None = None
 
-    def _finish_round(self, game: str, now: float) -> tuple[str, str, float] | None:
+    def _finish_round(self, game: str, now: float) -> tuple[str, str, float, float] | None:
         qualifies_kills = self._kills >= self.min_multikill and self._first_kill_at is not None
         defused_at = self._defused_at
-        first_kill_at, kills = self._first_kill_at, self._kills
+        first_kill_at, last_kill_at, kills = self._first_kill_at, self._last_kill_at, self._kills
         self._reset_round()
         if not qualifies_kills and defused_at is None:
             return None
-        starts = [t for t in (first_kill_at if qualifies_kills else None, defused_at) if t is not None]
-        lookback = max(0.0, now - min(starts)) + self.PRE_ROLL
+        times = [t for t in (first_kill_at, last_kill_at) if qualifies_kills and t is not None]
+        if defused_at is not None:
+            times.append(defused_at)
+        window_start = min(times) - self.PRE_ROLL
+        window_end = max(times) + self.POST_ROLL
         if qualifies_kills:
             labels = {2: "DoubleKill", 3: "TripleKill", 4: "QuadKill", 5: "Ace"}
             label = labels.get(kills, f"{kills}K")
         else:
             label = "BombDefuse"
-        return game, label, lookback
+        return game, label, window_start, window_end
 
-    def inspect(self, payload: dict[str, Any], now: float | None = None) -> tuple[str, str, float] | None:
-        """Return (game, label, lookback_seconds) when a round with a highlight ends, else None."""
+    def inspect(
+        self, payload: dict[str, Any], now: float | None = None
+    ) -> tuple[str, str, float, float] | None:
+        """Return (game, label, window_start, window_end) (epoch seconds) when a round with a highlight ends."""
         now = time.time() if now is None else now
         provider = _as_dict(payload.get("provider"))
         app_name = str(provider.get("name") or "Counter-Strike 2")
@@ -101,7 +108,7 @@ class CS2GSIAnalyzer:
         if provider_id and player_id and provider_id != player_id:
             return None
 
-        event: tuple[str, str, float] | None = None
+        event: tuple[str, str, float, float] | None = None
         phase = str(round_info.get("phase") or "")
         round_kills = _as_int(state.get("round_kills"))
         new_round = (phase == "freezetime" and self._last_round_phase != "freezetime") or round_kills < self._last_seen_kills
@@ -117,6 +124,7 @@ class CS2GSIAnalyzer:
             if round_kills > self._kills:
                 if self._kills == 0:
                     self._first_kill_at = now
+                self._last_kill_at = now
                 self._kills = round_kills
             bomb_state = str(round_info.get("bomb") or "")
             if bomb_state == "defused" and self._last_bomb_state != "defused" and self.clip_defuse:
@@ -259,21 +267,27 @@ class AutoClipEngine:
             "events": self.events_fired,
         }
 
-    def _fire(self, game: str, label: str, lookback: float | None = None) -> None:
-        """`lookback` (seconds) makes the saved clip reach that far back from the moment it is saved."""
+    def _fire(self, game: str, label: str, window: tuple[float, float] | None = None) -> None:
+        """`window` is the (start, end) epoch time the saved clip must cover; without one, the usual delay applies."""
         if not self.gate.allow():
             return
 
         def _delayed() -> None:
-            if self.delay_sec > 0:
-                if self._stop_event.wait(self.delay_sec):
+            if window is None:
+                if self.delay_sec > 0 and self._stop_event.wait(self.delay_sec):
+                    return
+            else:
+                # Make sure the recorder has footage up to the end of the window before saving.
+                if self._stop_event.wait(max(0.0, window[1] + 1.0 - time.time())):
                     return
             self.last_event = {"game": game, "label": label, "timestamp": time.time()}
             self.events_fired += 1
-            if lookback is None:
+            if window is None:
                 self.on_trigger(game, label)
             else:
-                self.on_trigger(game, label, lookback + self.delay_sec)  # type: ignore[call-arg]
+                saved_at = time.time()
+                # Seconds before the save moment at which the clip starts / ends.
+                self.on_trigger(game, label, saved_at - window[0], max(0.0, saved_at - window[1]))  # type: ignore[call-arg]
 
         t = threading.Thread(target=_delayed, daemon=True)
         t.start()
@@ -323,7 +337,7 @@ class AutoClipEngine:
                 else:
                     event = cs2.inspect(payload)
                 if event:
-                    engine._fire(*event)
+                    engine._fire(event[0], event[1], (event[2], event[3]) if len(event) == 4 else None)
 
                 self.send_response(200)
                 self.end_headers()

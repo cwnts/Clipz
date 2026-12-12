@@ -37,6 +37,12 @@ _BODIES: dict[str, str] = {
     "film": '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 4v16M16 4v16M3 9h5M3 15h5M16 9h5M16 15h5"/>',
     "monitor": '<rect x="3" y="4" width="18" height="12" rx="2.5"/><path d="M9 20h6M12 16v4"/>',
     "tag": '<path d="M3.5 12.5V4.5h8l9 9-8 8z"/><circle cx="8" cy="9" r="1.2"/>',
+    "pause": '<rect x="6" y="5" width="4" height="14" rx="1.2" fill="currentColor"/><rect x="14" y="5" width="4" height="14" rx="1.2" fill="currentColor"/>',
+    "step_back": '<path d="M6 5v14"/><path d="M19 5.5v13L9 12z" fill="currentColor"/>',
+    "step_forward": '<path d="M18 5v14"/><path d="M5 5.5v13L15 12z" fill="currentColor"/>',
+    "volume": '<path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/>',
+    "mute": '<path d="M4 9v6h4l5 4V5L8 9z"/><path d="M17 9.5l5 5M22 9.5l-5 5"/>',
+    "loop": '<path d="M17 3l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15"/><path d="M7 21l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/>',
     "wave": '<path d="M3 12h2M7 8v8M11 5v14M15 9v6M19 7v10M22 12h-1"/>',
 }
 

@@ -23,13 +23,16 @@ from ..tools import (
     compress_for_target_size,
     enforce_storage_quota,
     export_gif,
+    extract_frame,
     generate_thumbnail,
     probe_media,
     process_audio_tracks,
+    remove_segment,
     trim_clip,
 )
 from . import icons
 from .diagnostics_page import DiagnosticsPage
+from .editor_page import EditorPage
 from .library_page import LibraryPage
 from .overlay_window import GameOverlay
 from .settings_page import SHORTCUT_LABELS, SettingsPage
@@ -38,7 +41,7 @@ from .widgets import StatusDot, Toast, repolish
 
 Qt = QtCore.Qt
 
-_PAGE_LIBRARY, _PAGE_SETTINGS, _PAGE_DIAGNOSTICS = 0, 1, 2
+_PAGE_LIBRARY, _PAGE_EDITOR, _PAGE_SETTINGS, _PAGE_DIAGNOSTICS = 0, 1, 2, 3
 
 
 class TaskWorker(QtCore.QThread):
@@ -133,9 +136,11 @@ class ClipzWindow(QtWidgets.QMainWindow):
 
         self.stack = QtWidgets.QStackedWidget()
         self.library_page = LibraryPage()
+        self.editor_page = EditorPage()
         self.settings_page = SettingsPage()
         self.diagnostics_page = DiagnosticsPage()
         self.stack.addWidget(self.library_page)
+        self.stack.addWidget(self.editor_page)
         self.stack.addWidget(self.settings_page)
         self.stack.addWidget(self.diagnostics_page)
         layout.addWidget(self.stack, 1)
@@ -146,19 +151,25 @@ class ClipzWindow(QtWidgets.QMainWindow):
         page.refresh_requested.connect(self._manual_refresh)
         page.folder_requested.connect(self._open_clips_folder)
         page.save_requested.connect(lambda: self._save_clip(None))
-        page.clip_selected.connect(self._select_clip)
-        page.clip_activated.connect(self._play_clip)
-        inspector = page.inspector
-        inspector.close_requested.connect(self._close_inspector)
-        inspector.play_requested.connect(lambda: self._play_clip(self._selected()))
-        inspector.favorite_requested.connect(self._toggle_favorite)
-        inspector.folder_requested.connect(self._show_in_folder)
-        inspector.delete_requested.connect(self._delete_selected)
-        inspector.trim_requested.connect(self._do_trim)
-        inspector.compress_requested.connect(self._do_compress)
-        inspector.gif_requested.connect(self._do_gif)
-        inspector.audio_requested.connect(self._do_audio)
-        inspector.tags_requested.connect(self._save_tags)
+        page.clip_selected.connect(lambda clip: self._open_in_editor(clip, autoplay=True))
+        page.clip_context.connect(self._clip_context_menu)
+        editor = self.editor_page
+        editor.back_requested.connect(lambda: self._show_page(_PAGE_LIBRARY))
+        editor.clip_chosen.connect(self._open_clip_id)
+        editor.external_play_requested.connect(self._play_external)
+        editor.favorite_requested.connect(self._toggle_favorite)
+        editor.folder_requested.connect(self._show_in_folder)
+        editor.delete_requested.connect(self._delete_selected)
+        editor.trim_requested.connect(self._do_trim)
+        editor.cut_requested.connect(self._do_cut)
+        editor.compress_requested.connect(self._do_compress)
+        editor.gif_requested.connect(self._do_gif)
+        editor.frame_requested.connect(self._do_frame)
+        editor.audio_requested.connect(self._do_audio)
+        editor.tags_requested.connect(self._save_tags)
+        editor.rename_requested.connect(self._rename_clip)
+        editor.open_export_requested.connect(self._open_export)
+        editor.export_folder_requested.connect(self._show_export_in_folder)
 
         self.settings_page.save_requested.connect(self._save_settings)
         self.settings_page.cleanup_requested.connect(self._run_cleanup)
@@ -221,7 +232,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
         self.nav_group = QtWidgets.QButtonGroup(self)
         self.nav_group.setExclusive(True)
         for index, (label, glyph) in enumerate(
-            (("Library", "library"), ("Settings", "settings"), ("Diagnostics", "pulse"))
+            (("Library", "library"), ("Editor", "scissors"), ("Settings", "settings"), ("Diagnostics", "pulse"))
         ):
             button = QtWidgets.QPushButton(label)
             button.setObjectName("navButton")
@@ -379,7 +390,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
             _register(str(configured.get(action, "")).strip(), callback)
         _register("Ctrl+F", lambda: (self._show_page(_PAGE_LIBRARY), self.library_page.search.setFocus()))
         _register("F5", self._manual_refresh)
-        _register("Esc", self._close_inspector)
+        _register("Esc", self._escape)
 
     def _apply_hotkeys(self) -> None:
         shortcuts = self.cfg.get("shortcuts", {})
@@ -647,9 +658,10 @@ class ClipzWindow(QtWidgets.QMainWindow):
         if self.selected_id is not None:
             current = self.db.get_clip(self.selected_id)
             if current is None:
-                self._close_inspector()
+                self._clip_gone()
             else:
-                self.library_page.inspector.show_clip(current)
+                self.editor_page.load_clip(current)  # same clip: only refreshes the details
+        self._refresh_editor_choices()
         if self._fingerprint is None:
             self._fingerprint = self.db.fingerprint()
 
@@ -669,20 +681,53 @@ class ClipzWindow(QtWidgets.QMainWindow):
     def _selected(self) -> dict[str, Any] | None:
         return self.db.get_clip(self.selected_id) if self.selected_id is not None else None
 
-    def _select_clip(self, clip: dict[str, Any]) -> None:
-        self.selected_id = int(clip["id"])
+    def _escape(self) -> None:
+        if self.stack.currentIndex() == _PAGE_EDITOR:
+            self._show_page(_PAGE_LIBRARY)
+
+    def _open_clip_id(self, clip_id: int) -> None:
+        clip = self.db.get_clip(clip_id)
+        if clip:
+            self._open_in_editor(clip, autoplay=False)
+
+    def _open_in_editor(self, clip: dict[str, Any], *, autoplay: bool) -> None:
+        current = self.db.get_clip(int(clip["id"])) or clip
+        self.selected_id = int(current["id"])
         self.library_page.grid.set_selected(self.selected_id)
-        current = self.db.get_clip(self.selected_id) or clip
-        self.library_page.inspector.show_clip(current)
-        self.library_page.show_inspector(True)
+        self.editor_page.load_clip(current, autoplay=autoplay)
+        self._refresh_editor_choices()
+        self._show_page(_PAGE_EDITOR)
 
-    def _close_inspector(self) -> None:
+    def _refresh_editor_choices(self) -> None:
+        choices = [
+            (int(c["id"]), f"{c['game']} · {c['trigger_type']} · {c['filename']}")
+            for c in self.db.list_clips(limit=80)
+        ]
+        self.editor_page.set_clip_choices(choices, self.selected_id)
+
+    def _clip_gone(self) -> None:
+        """The open clip was deleted or removed from the library."""
         self.selected_id = None
-        self.library_page.inspector.clear()
+        self.editor_page.unload()
         self.library_page.grid.set_selected(None)
-        self.library_page.show_inspector(False)
+        if self.stack.currentIndex() == _PAGE_EDITOR:
+            self._show_page(_PAGE_LIBRARY)
 
-    def _play_clip(self, clip: dict[str, Any] | None) -> None:
+    def _clip_context_menu(self, clip: dict[str, Any], position: QtCore.QPoint) -> None:
+        menu = QtWidgets.QMenu(self)
+        menu.addAction("Open in editor", lambda: self._open_in_editor(clip, autoplay=True))
+        favorite = bool(clip.get("favorite"))
+        menu.addAction(
+            "Remove from favorites" if favorite else "Add to favorites",
+            lambda: self._toggle_favorite(clip),
+        )
+        menu.addAction("Show in folder", lambda: self._show_in_folder(clip))
+        menu.addSeparator()
+        menu.addAction("Delete…", lambda: self._delete_selected(clip))
+        menu.exec(position)
+
+    def _play_external(self) -> None:
+        clip = self._selected()
         if not clip:
             return
         path = Path(str(clip["filepath"]))
@@ -691,8 +736,8 @@ class ClipzWindow(QtWidgets.QMainWindow):
             return
         QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path)))
 
-    def _show_in_folder(self) -> None:
-        clip = self._selected()
+    def _show_in_folder(self, clip: dict[str, Any] | None = None) -> None:
+        clip = clip or self._selected()
         if clip:
             QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(Path(str(clip["filepath"])).parent)))
 
@@ -705,8 +750,8 @@ class ClipzWindow(QtWidgets.QMainWindow):
             return
         QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(folder)))
 
-    def _toggle_favorite(self) -> None:
-        clip = self._selected()
+    def _toggle_favorite(self, clip: dict[str, Any] | None = None) -> None:
+        clip = self.db.get_clip(int(clip["id"])) if clip else self._selected()
         if not clip:
             return
         favorite = not bool(clip.get("favorite"))
@@ -720,8 +765,8 @@ class ClipzWindow(QtWidgets.QMainWindow):
             self.db.update_clip(int(clip["id"]), tags=tags)
             self._notify("Tags saved", "success", 2200)
 
-    def _delete_selected(self) -> None:
-        clip = self._selected()
+    def _delete_selected(self, clip: dict[str, Any] | None = None) -> None:
+        clip = self.db.get_clip(int(clip["id"])) if clip else self._selected()
         if not clip:
             return
         answer = QtWidgets.QMessageBox.question(
@@ -733,6 +778,9 @@ class ClipzWindow(QtWidgets.QMainWindow):
         )
         if answer != QtWidgets.QMessageBox.StandardButton.Yes:
             return
+        is_open = self.selected_id is not None and int(clip["id"]) == self.selected_id
+        if is_open:
+            self.editor_page.release_file()  # the player must let go of the file before it is deleted
         removed = self.db.delete_clip(int(clip["id"]))
         if removed:
             for key in ("filepath", "thumbnail_path"):
@@ -741,7 +789,8 @@ class ClipzWindow(QtWidgets.QMainWindow):
                         Path(removed[key]).unlink(missing_ok=True)
                     except OSError as exc:
                         self._notify(f"Removed from the library, but couldn't delete {Path(removed[key]).name}: {exc}", "error", 7000)
-        self._close_inspector()
+        if is_open:
+            self._clip_gone()
         self._fingerprint = self.db.fingerprint()
         self._reload_library()
         self._notify("Clip deleted")
@@ -766,12 +815,24 @@ class ClipzWindow(QtWidgets.QMainWindow):
             thumbnail_path=str(thumb) if thumb else "",
         )
 
+    @staticmethod
+    def _derived_path(clip: dict[str, Any], tag: str, extension: str | None = None) -> Path:
+        """A new file next to the clip that never overwrites an earlier export."""
+        source = Path(str(clip["filepath"]))
+        suffix = extension or source.suffix
+        candidate = source.with_name(f"{source.stem}_{tag}{suffix}")
+        number = 2
+        while candidate.exists():
+            candidate = source.with_name(f"{source.stem}_{tag}_{number}{suffix}")
+            number += 1
+        return candidate
+
     def _run_clip_tool(self, label: str, work: Callable[[dict[str, Any]], Path], trigger: str, done_label: str) -> None:
         clip = self._selected()
         if not clip:
             return
-        inspector = self.library_page.inspector
-        inspector.set_busy(True)
+        editor = self.editor_page
+        editor.set_busy(True)
         self._notify(label, duration_ms=2500)
 
         def run() -> Path:
@@ -780,13 +841,14 @@ class ClipzWindow(QtWidgets.QMainWindow):
             return out
 
         def done(out: Path) -> None:
-            inspector.set_busy(False)
+            editor.set_busy(False)
+            editor.show_export(str(out))
             self._fingerprint = self.db.fingerprint()
             self._reload_library()
             self._notify(f"{done_label} · {out.name}", "success", 5000)
 
         def failed(message: str) -> None:
-            inspector.set_busy(False)
+            editor.set_busy(False)
             self._warn("Clipz", message)
 
         self._run_task(run, done, on_error=failed)
@@ -794,35 +856,110 @@ class ClipzWindow(QtWidgets.QMainWindow):
     def _do_trim(self, start: float, end: float, accurate: bool) -> None:
         self._run_clip_tool(
             "Trimming clip…",
-            lambda clip: trim_clip(Path(clip["filepath"]), start, end, accurate=accurate),
+            lambda clip: trim_clip(
+                Path(clip["filepath"]), start, end, self._derived_path(clip, "trimmed"), accurate=accurate
+            ),
             "Trimmed",
             "Trimmed",
+        )
+
+    def _do_cut(self, start: float, end: float) -> None:
+        self._run_clip_tool(
+            "Cutting out the selection…",
+            lambda clip: remove_segment(Path(clip["filepath"]), start, end, self._derived_path(clip, "cut")),
+            "Edited",
+            "Cut saved",
         )
 
     def _do_compress(self, target_mb: int) -> None:
         self._run_clip_tool(
             f"Compressing to under {target_mb} MB…",
-            lambda clip: compress_for_target_size(Path(clip["filepath"]), target_mb=float(target_mb)),
+            lambda clip: compress_for_target_size(
+                Path(clip["filepath"]), target_mb=float(target_mb), output_path=self._derived_path(clip, f"{target_mb}MB")
+            ),
             f"Compressed{target_mb}MB",
             "Compressed",
         )
 
     def _do_audio(self, mode: str) -> None:
+        tags = {"mute-mic": "nomic", "mix": "mixed", "mute-all": "muted", "extract-mp3": "audio"}
+        extension = ".mp3" if mode == "extract-mp3" else None
         self._run_clip_tool(
             "Processing audio…",
-            lambda clip: process_audio_tracks(Path(clip["filepath"]), mode=mode),
+            lambda clip: process_audio_tracks(
+                Path(clip["filepath"]), mode=mode, output_path=self._derived_path(clip, tags.get(mode, "audio"), extension)
+            ),
             f"Audio_{sanitize_segment(mode)}",
             "Saved",
         )
 
-    def _do_gif(self, start: float, end: float) -> None:
-        stop = min(start + 5.0, max(start + 1.0, end))
+    def _do_gif(self, start: float, end: float, fps: int, width: int) -> None:
+        stop = min(end, start + 30.0)
         self._run_clip_tool(
             "Exporting GIF…",
-            lambda clip: export_gif(Path(clip["filepath"]), start, stop),
+            lambda clip: export_gif(
+                Path(clip["filepath"]), start, stop, self._derived_path(clip, "clip", ".gif"), fps=fps, width=width
+            ),
             "GIF",
             "GIF exported",
         )
+
+    def _do_frame(self, seconds: float) -> None:
+        clip = self._selected()
+        duration = float(clip.get("duration_sec") or 0.0) if clip else 0.0
+        if duration > 0.1:
+            seconds = min(seconds, duration - 0.1)  # a frame exactly at the end does not exist
+        self._run_clip_tool(
+            "Saving the frame…",
+            lambda clip: extract_frame(
+                Path(clip["filepath"]), seconds, self._derived_path(clip, f"frame_{int(seconds * 1000)}ms", ".png")
+            ),
+            "Frame",
+            "Frame saved",
+        )
+
+    def _rename_clip(self, new_name: str) -> None:
+        clip = self._selected()
+        if not clip:
+            return
+        if not new_name.strip():
+            self._notify("Type a new file name first.", "error", 3000)
+            return
+        source = Path(str(clip["filepath"]))
+        if new_name.lower().endswith(source.suffix.lower()):
+            new_name = new_name[: -len(source.suffix)]  # the extension is kept automatically
+        destination = source.with_name(f"{sanitize_segment(new_name, max_len=120)}{source.suffix}")
+        if destination == source:
+            self._notify("That is already the file name.", duration_ms=2500)
+            return
+        if destination.exists():
+            self._notify(f"{destination.name} already exists.", "error", 5000)
+            return
+        self.editor_page.release_file()  # the player must let go before the file moves
+        try:
+            source.rename(destination)
+        except OSError as exc:
+            self._notify(f"Couldn't rename: {exc}", "error", 6000)
+            self.editor_page.load_clip(clip)
+            return
+        self.db.update_clip(int(clip["id"]), filepath=destination)
+        self._fingerprint = self.db.fingerprint()
+        self._reload_library()
+        self.editor_page.load_clip(self.db.get_clip(int(clip["id"])) or clip)
+        self._notify(f"Renamed to {destination.name}", "success")
+
+    def _open_export(self, path: str) -> None:
+        if not path:
+            return
+        found = self.db.get_clip_by_path(Path(path))
+        if found:
+            self._open_in_editor(found, autoplay=False)
+        else:
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(path))
+
+    def _show_export_in_folder(self, path: str) -> None:
+        if path:
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(Path(path).parent)))
 
     # ------------------------------------------------------------------ settings
 
@@ -914,6 +1051,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
             proc.terminate()
         for worker in list(self._workers):
             worker.wait(20000)  # never exit with a thread still running
+        self.editor_page.shutdown()
         self._ui_settings.setValue("geometry", self.saveGeometry())
         QtWidgets.QApplication.quit()
 

@@ -468,7 +468,7 @@ class SettingsPage(QtWidgets.QWidget):
         gsi.add_row(
             setting_row(
                 "CS2: clip a multi-kill from",
-                "One clip per round, from 5 s before your first kill to the end of the round. 3 = triple kill or better.",
+                "One clip per round, from 5 s before your first kill to 5 s after your last. 3 = triple kill or better.",
                 self._spin("autoclip", "gsi_min_multikill", 2, 20, " kills"),
                 control_width=140,
             )

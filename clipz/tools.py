@@ -6,6 +6,9 @@ import json
 import math
 import shutil
 import subprocess
+import tempfile
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -405,6 +408,100 @@ def export_gif(
     if res.returncode != 0 or not out.is_file():
         raise RuntimeError(f"GIF export failed: {res.stderr.strip()[-400:]}")
     return out
+
+
+def extract_frame(input_path: Path, at_sec: float, output_path: Path | None = None) -> Path:
+    """Save the frame at `at_sec` as a full-resolution PNG next to the clip."""
+    _require_ffmpeg()
+    if not input_path.is_file():
+        raise FileNotFoundError(f"Clip not found: {input_path}")
+    out = output_path or input_path.with_name(f"{input_path.stem}_frame_{int(max(0.0, at_sec) * 1000)}ms.png")
+    cmd = ["ffmpeg", "-y", "-ss", f"{max(0.0, at_sec):.3f}", "-i", str(input_path), "-frames:v", "1", str(out)]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60.0, check=False)
+    if res.returncode != 0 or not out.is_file():
+        raise RuntimeError(f"Frame export failed: {res.stderr.strip()[-400:]}")
+    return out
+
+
+def remove_segment(
+    input_path: Path,
+    start_sec: float,
+    end_sec: float,
+    output_path: Path | None = None,
+) -> Path:
+    """Cut [start, end] out of a clip and join what remains (frame-accurate re-encode)."""
+    _require_ffmpeg()
+    if not input_path.is_file():
+        raise FileNotFoundError(f"Clip not found: {input_path}")
+    total = probe_media(input_path).duration_sec
+    if start_sec < 0 or end_sec <= start_sec:
+        raise ValueError(f"Invalid range: start={start_sec}, end={end_sec}")
+    keep_head = start_sec > 0.05
+    keep_tail = end_sec < total - 0.05
+    if not keep_head and not keep_tail:
+        raise ValueError("That would remove the whole clip.")
+    out = output_path or input_path.with_name(f"{input_path.stem}_cut{input_path.suffix}")
+
+    with tempfile.TemporaryDirectory(prefix="clipz_cut_", dir=str(out.parent)) as work:
+        parts: list[Path] = []
+        if keep_head:
+            parts.append(trim_clip(input_path, 0.0, start_sec, Path(work) / f"a{input_path.suffix}", accurate=True))
+        if keep_tail:
+            parts.append(trim_clip(input_path, end_sec, total, Path(work) / f"b{input_path.suffix}", accurate=True))
+        if len(parts) == 1:
+            shutil.move(str(parts[0]), str(out))
+            return out
+        listing = Path(work) / "parts.txt"
+        listing.write_text("".join(f"file '{p}'\n" for p in parts), encoding="utf-8")
+        cmd = [
+            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(listing),
+            "-map", "0", "-c", "copy", "-movflags", "+faststart", str(out),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300.0, check=False)
+        if res.returncode != 0 or not out.is_file():
+            raise RuntimeError(f"Cut failed: {res.stderr.strip()[-400:]}")
+    return out
+
+
+def generate_timeline_strip(
+    input_path: Path,
+    frames: int = 12,
+    height: int = 64,
+    cancel: threading.Event | None = None,
+) -> Path | None:
+    """A single JPEG of evenly spaced frames, drawn behind the editor timeline. Cached per clip version."""
+    if not shutil.which("ffmpeg") or not input_path.is_file():
+        return None
+    stat = input_path.stat()
+    directory = cache_dir() / "timeline"
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / f"{input_path.stem}_{int(stat.st_mtime)}_{stat.st_size}.jpg"
+    if target.is_file() and target.stat().st_size > 0:
+        return target
+    duration = probe_media(input_path).duration_sec
+    if duration <= 0:
+        return None
+    cmd = [
+        "ffmpeg", "-y", "-skip_frame", "nokey", "-i", str(input_path), "-an", "-vf",
+        f"fps={frames}/{duration:.3f},scale=-2:{height},tile={frames}x1",
+        "-frames:v", "1", "-q:v", "6", str(target),
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + 90.0
+    while True:
+        try:
+            proc.wait(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            if (cancel is not None and cancel.is_set()) or time.monotonic() > deadline:
+                proc.kill()
+                proc.wait()
+                target.unlink(missing_ok=True)
+                return None
+    if proc.returncode == 0 and target.is_file() and target.stat().st_size > 0:
+        return target
+    target.unlink(missing_ok=True)
+    return None
 
 
 def enforce_storage_quota(db: ClipDatabase, max_storage_gb: float, *, dry_run: bool = False) -> list[dict[str, Any]]:

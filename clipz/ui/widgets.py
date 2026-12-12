@@ -320,7 +320,7 @@ class ThumbLabel(QtWidgets.QWidget):
 
 class ClipCard(QtWidgets.QFrame):
     clicked = QtCore.pyqtSignal(dict)
-    activated = QtCore.pyqtSignal(dict)
+    context_requested = QtCore.pyqtSignal(dict, QtCore.QPoint)
 
     def __init__(self, clip: dict[str, Any], selected: bool = False, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -386,10 +386,8 @@ class ClipCard(QtWidgets.QFrame):
             self.clicked.emit(self.clip)
         super().mousePressEvent(event)
 
-    def mouseDoubleClickEvent(self, event: QtGui.QMouseEvent) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.activated.emit(self.clip)
-        super().mouseDoubleClickEvent(event)
+    def contextMenuEvent(self, event: QtGui.QContextMenuEvent) -> None:  # noqa: N802
+        self.context_requested.emit(self.clip, event.globalPos())
 
 
 class EmptyState(QtWidgets.QFrame):
@@ -427,7 +425,7 @@ class ClipGrid(QtWidgets.QScrollArea):
     """Responsive grid of clip cards; resizes columns to the available width."""
 
     clip_selected = QtCore.pyqtSignal(dict)
-    clip_activated = QtCore.pyqtSignal(dict)
+    clip_context = QtCore.pyqtSignal(dict, QtCore.QPoint)
 
     _MIN_CARD = 238
     _MAX_CARD = 340
@@ -469,7 +467,7 @@ class ClipGrid(QtWidgets.QScrollArea):
         for clip in clips:
             card = ClipCard(clip, selected=selected_id is not None and int(clip["id"]) == selected_id)
             card.clicked.connect(self.clip_selected)
-            card.activated.connect(self.clip_activated)
+            card.context_requested.connect(self.clip_context)
             self._cards.append(card)
         self._relayout()
 

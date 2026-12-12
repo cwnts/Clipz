@@ -5,7 +5,7 @@ All the core clipping, auto-clipping, auto-naming, and editing tools you want fr
 
 ## Why It's So Lightweight
 - **GPU-only capture**: Uses [`gpu-screen-recorder`](https://git.dec05eba.com/gpu-screen-recorder/about/) (in Arch `extra` / CachyOS `cachyos-extra-v3`) for zero-copy NVENC/VAAPI/AMF replay buffering directly in RAM.
-- **Native Qt6 desktop app**: a fast dark-mode library, editor and settings UI (`clipz-app`) with a system-tray mode, written against PyQt6 and nothing else.
+- **Native Qt6 desktop app**: a fast dark-mode library, built-in video player and editor, and settings UI (`clipz-app`) with a system-tray mode, written against PyQt6 and nothing else.
 - **No other Python packages**: the daemon, CLI and auto-clip engine are 100% standard library (`tomllib`, `sqlite3`, `http.server`).
 - **Optional local web UI (`127.0.0.1:7420`)** with zero external JS/CSS.
 
@@ -13,7 +13,7 @@ All the core clipping, auto-clipping, auto-naming, and editing tools you want fr
 - **Instant Replay Buffer**: Save the last 10s, 30s, 60s, 5m, or 10m with a single hotkey, plus continuous recording toggle and instant GPU screenshots.
 - **Starts itself**: opening the desktop app starts the replay buffer and auto-clipper (configurable), and it can launch at login straight into the tray.
 - **Auto-Clipping Engine** (needs a supported event source; Clipz never guesses highlights from arbitrary gameplay):
-  - **Counter-Strike 2 Game State Integration (GSI)** on `127.0.0.1:7421`: triple kills, quad kills and aces, as **one clip per round** that starts 5 seconds before your first kill and ends when the round ends. Your own bomb defuses count only when CS2 confirms you made them. Only *your* play counts; spectated players are ignored. One-click config install in Settings.
+  - **Counter-Strike 2 Game State Integration (GSI)** on `127.0.0.1:7421`: triple kills, quad kills and aces, as **one clip per round** that starts 5 seconds before your first kill and ends 5 seconds after your last one. Your own bomb defuses count only when CS2 confirms you made them. Only *your* play counts; spectated players are ignored. One-click config install in Settings.
   - **Dota 2 GSI** kill streaks through the same listener (Dota needs its own `gamestate_integration_*.cfg`, not installed automatically).
   - **Game Log Regex Watcher** (Minecraft advancements/challenges, or any game that writes a log).
   - **Optional PipeWire Audio Spike Trigger** (clips hype reactions above a configurable dB threshold; works in any game).
@@ -22,6 +22,7 @@ All the core clipping, auto-clipping, auto-naming, and editing tools you want fr
 - **Auto-Naming & Per-Game Folders**:
   - Detects active games via Steam/Proton `/proc` (`SteamAppId` + local `appmanifest_*.acf`), Hyprland, Sway, KDE Plasma, and X11.
   - Renames and organizes clips automatically, e.g. `~/Videos/Clipz/Counter-Strike_2/Counter-Strike_2_TripleKill_2026-12-02_21-14-08.mp4`.
+- **Built-in Player & Editor** (its own tab): click any clip to watch it with frame stepping, speed control, separate game/mic audio tracks and fullscreen. Drag handles on a thumbnail timeline to pick a range, then keep it (fast or frame-exact), cut it out, shrink it for Discord, export a GIF, save a still frame, or mute/mix audio tracks. Every edit saves a new clip and never overwrites the original. Shortcuts: `Space` play/pause, `←/→` skip 1 s (`Shift` 5 s), `,` `.` step a frame, `I`/`O` set start/end, `L` loop.
 - **Built-in Clip Toolkit (UI + CLI)**:
   - **Fast Lossless & Frame-Accurate Trimmer**
   - **Discord / Chat Size Compressor** (one-click 10 MB, 25 MB, 50 MB targets)
@@ -42,7 +43,7 @@ An optional matching **Clipz Crimson (Black & Dark Red)** KDE Plasma system colo
 
 ### Option 2: Install a prebuilt package
 ```bash
-sudo pacman -U clipz-1.2.1-1-any.pkg.tar.zst
+sudo pacman -U clipz-1.3.0-1-any.pkg.tar.zst
 ```
 
 ### Option 3: One-command user install (no package)

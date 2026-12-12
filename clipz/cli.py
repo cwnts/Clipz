@@ -47,8 +47,8 @@ def _cmd_daemon(cfg: dict[str, Any], with_ui: bool) -> int:
     replay = ReplayDaemon(cfg)
     stop_event = threading.Event()
 
-    def _on_auto_trigger(game: str, label: str, lookback: float | None = None) -> None:
-        if not trigger_save_clip(trigger=label, game_override=game or None, lookback=lookback):
+    def _on_auto_trigger(game: str, label: str, lookback: float | None = None, tail: float | None = None) -> None:
+        if not trigger_save_clip(trigger=label, game_override=game or None, lookback=lookback, tail=tail):
             print(
                 f"[clipz] Auto-clip detected ({label}) but replay buffer is not running.",
                 file=sys.stderr,

@@ -116,22 +116,28 @@ def build_gsr_command(cfg: dict[str, Any], staging_dir: Path, hook_script: Path 
     return cmd
 
 
-def write_pending_trigger(trigger: str, game_override: str | None = None, trim_seconds: float | None = None) -> None:
+def write_pending_trigger(
+    trigger: str,
+    game_override: str | None = None,
+    trim_seconds: float | None = None,
+    trim_tail: float | None = None,
+) -> None:
     """Record the trigger metadata briefly so the post-save hook names the clip accurately."""
     payload = {
         "trigger": trigger,
         "game_override": game_override or "",
         "trim_seconds": float(trim_seconds) if trim_seconds else 0.0,
+        "trim_tail": float(trim_tail) if trim_tail else 0.0,
         "timestamp": time.time(),
     }
     pending_trigger_path().write_text(json.dumps(payload), encoding="utf-8")
 
 
-def consume_pending_trigger_details(max_age_sec: float = 15.0) -> tuple[str, str, float]:
-    """Consume recent trigger metadata: (trigger, game_override, trim_seconds); defaults to ('Manual', '', 0)."""
+def consume_pending_trigger_details(max_age_sec: float = 15.0) -> tuple[str, str, float, float]:
+    """Consume recent trigger metadata: (trigger, game_override, trim_start, trim_tail); defaults to ('Manual', '', 0, 0)."""
     path = pending_trigger_path()
     if not path.is_file():
-        return "Manual", "", 0.0
+        return "Manual", "", 0.0, 0.0
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         path.unlink(missing_ok=True)
@@ -141,15 +147,16 @@ def consume_pending_trigger_details(max_age_sec: float = 15.0) -> tuple[str, str
                 str(data.get("trigger") or "Manual"),
                 str(data.get("game_override") or ""),
                 max(0.0, float(data.get("trim_seconds") or 0.0)),
+                max(0.0, float(data.get("trim_tail") or 0.0)),
             )
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         pass
-    return "Manual", "", 0.0
+    return "Manual", "", 0.0, 0.0
 
 
 def consume_pending_trigger(max_age_sec: float = 15.0) -> tuple[str, str]:
     """Consume recent trigger metadata if present and fresh; defaults to ('Manual', '')."""
-    trigger, game, _trim = consume_pending_trigger_details(max_age_sec)
+    trigger, game, _start, _tail = consume_pending_trigger_details(max_age_sec)
     return trigger, game
 
 
@@ -222,18 +229,20 @@ def trigger_save_clip(
     seconds: int | None = None,
     game_override: str | None = None,
     lookback: float | None = None,
+    tail: float | None = None,
 ) -> bool:
     """Signal the running gpu-screen-recorder replay buffer to save a clip immediately.
 
-    `lookback` asks for exactly that many seconds: the next larger native save length is requested from the
-    recorder and the post-save hook trims the clip down to it.
+    `lookback` asks for a clip that starts that many seconds before now and, with `tail`, ends that many seconds
+    before now: the next larger native save length is requested from the recorder and the post-save hook trims
+    the clip to the exact window.
     """
     pid = read_recorder_pid()
     if pid is None:
         return False
     if lookback:
         seconds = int(lookback) + 1
-    write_pending_trigger(trigger=trigger, game_override=game_override, trim_seconds=lookback)
+    write_pending_trigger(trigger=trigger, game_override=game_override, trim_seconds=lookback, trim_tail=tail)
     sig = _signal_for_seconds(seconds)
     try:
         os.kill(pid, sig)
@@ -286,14 +295,16 @@ def take_screenshot(cfg: dict[str, Any]) -> Path:
     return dest
 
 
-def _trim_to_last_seconds(clip: Path, keep_seconds: float) -> None:
-    """Cut a freshly saved clip down to its final `keep_seconds` (fast stream copy). Keeps the original on any problem."""
+def _trim_to_window(clip: Path, start_back: float, end_back: float) -> None:
+    """Cut a freshly saved clip to [end - start_back, end - end_back] (fast stream copy). Keeps the original on any problem."""
     try:
         duration = probe_media(clip).duration_sec
-        if duration <= keep_seconds + 1.0:
+        start = max(0.0, duration - start_back)
+        end = min(duration, duration - end_back)
+        if end <= start + 0.5 or (start < 0.5 and duration - end < 0.5):
             return
         trimmed = clip.with_name(f".{clip.stem}.trim{clip.suffix}")
-        trim_clip(clip, duration - keep_seconds, duration, output_path=trimmed)
+        trim_clip(clip, start, end, output_path=trimmed)
         if trimmed.is_file() and trimmed.stat().st_size > 0:
             trimmed.replace(clip)
     except Exception as exc:  # noqa: BLE001 (a failed trim must never lose the clip)
@@ -307,7 +318,7 @@ def handle_post_save_hook(
     db: ClipDatabase | None = None,
 ) -> dict[str, Any]:
     """Invoked by gpu-screen-recorder `-sc`: auto-name, organize, probe, thumbnail, index, and enforce quota."""
-    trigger, game_override, trim_seconds = consume_pending_trigger_details()
+    trigger, game_override, trim_seconds, trim_tail = consume_pending_trigger_details()
     if clip_type == "regular" and trigger == "Manual":
         trigger = "Recording"
     elif clip_type == "screenshot":
@@ -320,7 +331,7 @@ def handle_post_save_hook(
         game_name = ctx.game_name
 
     if trim_seconds > 0:
-        _trim_to_last_seconds(saved_file, trim_seconds)
+        _trim_to_window(saved_file, trim_seconds, trim_tail)
     final_path = move_and_name_clip(saved_file, cfg, game_name=game_name, trigger=trigger)
     info = probe_media(final_path)
     thumb = generate_thumbnail(final_path) if final_path.suffix.lower() in {".mp4", ".mkv", ".webm"} else None
