@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,15 +22,6 @@ class DetectedContext:
     process_name: str = ""
     steam_app_id: str = ""
 
-
-_STEAM_LIBRARY_HINTS = [
-    Path.home() / ".local/share/Steam/steamapps",
-    Path.home() / ".steam/steam/steamapps",
-    Path.home() / ".steam/root/steamapps",
-    Path.home() / ".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps",
-]
-
-_CS2_CFG_SUBPATH = Path("common") / "Counter-Strike Global Offensive" / "game" / "csgo" / "cfg"
 
 _NON_GAME_CLASSES = {
     "firefox",
@@ -54,6 +46,27 @@ _NON_GAME_CLASSES = {
     "obsidian",
     "steam",
     "steamwebhelper",
+    # Windows executables (without .exe)
+    "explorer",
+    "chrome",
+    "msedge",
+    "code",
+    "windowsterminal",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "devenv",
+    "slack",
+    "teams",
+    "notepad",
+    "taskmgr",
+    "clipz",
+    "clipz-app",
+    "applicationframehost",
+    "searchhost",
+    "shellexperiencehost",
+    "systemsettings",
+    "textinputhost",
 }
 
 
@@ -75,29 +88,119 @@ def _run_cmd(cmd: list[str], timeout: float = 1.5) -> str | None:
     return None
 
 
-def _steam_library_dirs() -> list[Path]:
+@dataclass(frozen=True)
+class SteamApp:
+    app_id: str
+    name: str
+    install_dir: str  # folder name under steamapps/common
+    library: Path  # the steamapps folder holding the manifest
+    path: Path  # <library>/common/<install_dir>
+
+
+_CS2_CFG_SUBPATH = Path("common") / "Counter-Strike Global Offensive" / "game" / "csgo" / "cfg"
+
+
+def steam_root_candidates() -> list[Path]:
+    """Folders that may be a Steam installation (each contains steamapps/)."""
+    roots: list[Path] = []
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            for hive, key, value in (
+                (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
+            ):
+                try:
+                    with winreg.OpenKey(hive, key) as handle:
+                        roots.append(Path(str(winreg.QueryValueEx(handle, value)[0])))
+                except OSError:
+                    continue
+        except ImportError:
+            pass
+        for env in ("ProgramFiles(x86)", "ProgramFiles"):
+            if os.environ.get(env):
+                roots.append(Path(os.environ[env]) / "Steam")
+        roots.append(Path("C:/Program Files (x86)/Steam"))
+    else:
+        home = Path.home()
+        roots += [
+            home / ".local/share/Steam",
+            home / ".steam/steam",
+            home / ".steam/root",
+            home / ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+        ]
+    return roots
+
+
+def _steam_library_dirs(extra: list[str | Path] | None = None) -> list[Path]:
+    """Every `steamapps` folder: each Steam install plus the libraries it lists, plus any extras."""
     dirs: list[Path] = []
     seen: set[Path] = set()
-    for candidate in _STEAM_LIBRARY_HINTS:
-        if candidate.is_dir():
+
+    def add(candidate: Path) -> Path | None:
+        try:
+            if not candidate.is_dir():
+                return None
             resolved = candidate.resolve()
-            if resolved not in seen:
-                seen.add(resolved)
-                dirs.append(resolved)
-            vdf = resolved / "libraryfolders.vdf"
-            if vdf.is_file():
-                try:
-                    text = vdf.read_text(encoding="utf-8", errors="ignore")
-                    for match in re.finditer(r'"path"\s+"([^"]+)"', text):
-                        extra = Path(match.group(1).replace("\\\\", "/")) / "steamapps"
-                        if extra.is_dir():
-                            r_extra = extra.resolve()
-                            if r_extra not in seen:
-                                seen.add(r_extra)
-                                dirs.append(r_extra)
-                except OSError:
-                    pass
+        except OSError:
+            return None
+        if resolved not in seen:
+            seen.add(resolved)
+            dirs.append(resolved)
+        return resolved
+
+    for root in steam_root_candidates():
+        steamapps = add(root / "steamapps")
+        if steamapps is None:
+            continue
+        vdf = steamapps / "libraryfolders.vdf"
+        if vdf.is_file():
+            try:
+                text = vdf.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for match in re.finditer(r'"path"\s+"([^"]+)"', text):
+                add(Path(match.group(1).replace("\\\\", "/")) / "steamapps")
+    for raw in extra or []:
+        text = str(raw).strip()
+        if not text:
+            continue
+        folder = Path(os.path.expandvars(text)).expanduser()
+        add(folder if folder.name.lower() == "steamapps" else folder / "steamapps")
     return dirs
+
+
+def steam_apps(extra: list[str | Path] | None = None, library_dirs: list[Path] | None = None) -> list[SteamApp]:
+    """Installed Steam games, read from the appmanifest_*.acf files of every library."""
+    apps: list[SteamApp] = []
+    for library in library_dirs if library_dirs is not None else _steam_library_dirs(extra):
+        try:
+            manifests = sorted(library.glob("appmanifest_*.acf"))
+        except OSError:
+            continue
+        for manifest in manifests:
+            try:
+                text = manifest.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            app_id = re.search(r'"appid"\s+"(\d+)"', text)
+            name = re.search(r'"name"\s+"([^"]+)"', text)
+            install = re.search(r'"installdir"\s+"([^"]+)"', text)
+            if not app_id:
+                continue
+            install_dir = install.group(1) if install else ""
+            apps.append(
+                SteamApp(
+                    app_id=app_id.group(1),
+                    name=(name.group(1) if name else install_dir or f"SteamApp_{app_id.group(1)}").strip(),
+                    install_dir=install_dir,
+                    library=library,
+                    path=library / "common" / install_dir,
+                )
+            )
+    return apps
 
 
 def find_cs2_cfg_dir(library_dirs: list[Path] | None = None) -> Path | None:
@@ -114,21 +217,58 @@ def lookup_steam_app_name(app_id: str, extra_dirs: list[Path] | None = None) -> 
     """Resolve Steam AppID to its official title from local appmanifest_<id>.acf files."""
     if not app_id or not app_id.isdigit():
         return None
-    search_dirs = list(extra_dirs) if extra_dirs is not None else _steam_library_dirs()
-    for lib_dir in search_dirs:
-        acf = lib_dir / f"appmanifest_{app_id}.acf"
-        if acf.is_file():
-            try:
-                content = acf.read_text(encoding="utf-8", errors="ignore")
-                match = re.search(r'"name"\s+"([^"]+)"', content)
-                if match:
-                    return match.group(1).strip()
-            except OSError:
-                continue
+    for app in steam_apps(library_dirs=list(extra_dirs) if extra_dirs is not None else None):
+        if app.app_id == app_id:
+            return app.name
+    return None
+
+
+def _steam_app_for_path(image_path: str) -> SteamApp | None:
+    """The installed Steam game that owns an executable path (Windows has no SteamAppId in the environment)."""
+    if not image_path:
+        return None
+    lowered = os.path.normcase(os.path.normpath(image_path))
+    for app in steam_apps():
+        if not app.install_dir:
+            continue
+        base = os.path.normcase(os.path.normpath(str(app.path)))
+        if lowered == base or lowered.startswith(base + os.sep):
+            return app
     return None
 
 
 def detect_running_steam_game(proc_root: Path = Path("/proc"), steam_dirs: list[Path] | None = None) -> DetectedContext | None:
+    """The running Steam game: SteamAppId in /proc (Linux, native and Proton) or an exe under steamapps (Windows)."""
+    if sys.platform == "win32":
+        return _detect_running_steam_game_windows()
+    return _detect_running_steam_game_proc(proc_root, steam_dirs)
+
+
+def _detect_running_steam_game_windows() -> DetectedContext | None:
+    from . import sysinfo
+
+    apps = steam_apps()
+    if not apps:
+        return None
+    bases = [(os.path.normcase(os.path.normpath(str(a.path))), a) for a in apps if a.install_dir]
+    for pid in sysinfo.list_pids():
+        image = sysinfo.process_image_path(pid)
+        if not image:
+            continue
+        lowered = os.path.normcase(os.path.normpath(image))
+        for base, app in bases:
+            if lowered.startswith(base + os.sep):
+                return DetectedContext(
+                    game_name=app.name,
+                    source="steam",
+                    is_game=True,
+                    process_name=Path(image).stem,
+                    steam_app_id=app.app_id,
+                )
+    return None
+
+
+def _detect_running_steam_game_proc(proc_root: Path, steam_dirs: list[Path] | None) -> DetectedContext | None:
     """Inspect /proc for processes with SteamAppId in environment (covers native & Proton games)."""
     if not proc_root.is_dir():
         return None
@@ -242,6 +382,18 @@ def _detect_x11_window() -> tuple[str, str] | None:
     return None
 
 
+def _detect_windows_window() -> tuple[str, str] | None:
+    from . import sysinfo
+
+    focus = sysinfo.foreground_window()
+    if focus is None:
+        return None
+    pid, title = focus
+    image = sysinfo.process_image_path(pid)
+    stem = Path(image).stem if image else ""
+    return (stem, title) if (stem or title) else None
+
+
 def _apply_alias(raw: str, aliases: dict[str, str]) -> str | None:
     key = raw.strip().lower()
     if not key:
@@ -278,6 +430,7 @@ def detect_active_context(cfg: dict[str, Any]) -> DetectedContext:
         ("sway", _detect_sway_window),
         ("kde", _detect_kde_window),
         ("x11", _detect_x11_window),
+        ("windows", _detect_windows_window),
     ):
         result = fn()
         if not result:

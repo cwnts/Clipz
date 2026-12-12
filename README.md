@@ -1,15 +1,16 @@
 # Clipz
 
-Ultra-lightweight, 100% local game clipping software built for **CachyOS (Arch Linux)**.  
+Ultra-lightweight, 100% local game clipping software for **Windows and Linux** (built on and for CachyOS/Arch).  
 All the core clipping, auto-clipping, auto-naming, and editing tools you want from Medal — **with zero social feed, zero accounts, zero Electron bloat, and zero telemetry.**
 
 ## Why It's So Lightweight
-- **GPU-only capture**: Uses [`gpu-screen-recorder`](https://git.dec05eba.com/gpu-screen-recorder/about/) (in Arch `extra` / CachyOS `cachyos-extra-v3`) for zero-copy NVENC/VAAPI/AMF replay buffering directly in RAM.
+- **GPU capture**: on Linux, [`gpu-screen-recorder`](https://git.dec05eba.com/gpu-screen-recorder/about/) gives zero-copy NVENC/VAAPI/AMF replay buffering directly in RAM. On Windows (and Linux without it) Clipz uses a rolling ffmpeg buffer with NVENC/AMF/QuickSync when available.
 - **Native Qt6 desktop app**: a fast dark-mode library, built-in video player and editor, and settings UI (`clipz-app`) with a system-tray mode, written against PyQt6 and nothing else.
 - **No other Python packages**: the daemon, CLI and auto-clip engine are 100% standard library (`tomllib`, `sqlite3`, `http.server`).
 - **Optional local web UI (`127.0.0.1:7420`)** with zero external JS/CSS.
 
 ## Features
+- **Auto game detection** (new in 2.0): Clipz finds supported games on any Steam library or drive (Windows and Linux) and creates their auto-clip config files for you. Today that is Counter-Strike 2 and Dota 2; it keeps the files repaired when you change a port and sets up a game as soon as you install it. See Settings → Auto-clip → Supported games, or `clipz games`.
 - **Instant Replay Buffer**: Save the last 10s, 30s, 60s, 5m, or 10m with a single hotkey, plus continuous recording toggle and instant GPU screenshots.
 - **Starts itself**: opening the desktop app starts the replay buffer and auto-clipper (configurable), and it can launch at login straight into the tray.
 - **Auto-Clipping Engine** (needs a supported event source; Clipz never guesses highlights from arbitrary gameplay):
@@ -31,22 +32,34 @@ All the core clipping, auto-clipping, auto-naming, and editing tools you want fr
   - **Timestamped Highlight Bookmarks**
   - **Automatic Storage Quota Cleanup** (protects favorited clips)
 
-## Quick Install on CachyOS
+## Install
 
-### Option 1: Build and install the package (Recommended)
+### Windows 10 / 11
+Download from the [latest release](https://github.com/dillonjohnson729-byte/Clipz/releases/latest):
+- **`Clipz-Setup-<version>.exe`**: installer (Start menu entry, optional start-at-login).
+- **`Clipz-<version>-windows-x64.zip`**: portable build; unzip anywhere and run `Clipz.exe`.
+
+ffmpeg is bundled, so there is nothing else to install. Notes for Windows:
+- Screen capture uses ffmpeg (`ddagrab` on the GPU, `gdigrab` as a fallback) and your GPU's hardware encoder when it has one (NVIDIA NVENC, AMD AMF, Intel QuickSync), else x264. Games in **borderless or windowed** mode capture best.
+- **System audio** needs a loopback device. Enable *Stereo Mix* in Windows Sound settings, or install `virtual-audio-capturer`, then pick it in Settings → Capture → Windows capture (use *Detect audio devices*). Without one, clips are recorded without sound. A microphone track is optional there too.
+- System-wide hotkeys use Windows' own hotkey registration; keys another program already owns are shown as conflicts.
+- Audio-spike clipping isn't available on Windows yet.
+- Windows SmartScreen may warn about an unsigned app the first time; choose *More info → Run anyway*.
+
+### Linux (CachyOS / Arch)
+**Recommended: build and install the package**
 ```bash
 makepkg -si
 systemctl --user enable --now clipz.service   # optional: replay buffer without the app open
 ```
+Or install a prebuilt package from the release page:
+```bash
+sudo pacman -U clipz-2.0.0-1-any.pkg.tar.zst
+```
 Launch **Clipz** from your KDE Plasma Application Launcher (or run `clipz-app`).  
 An optional matching **Clipz Crimson (Black & Dark Red)** KDE Plasma system color scheme is also installed under **System Settings → Colors & Themes → Colors**.
 
-### Option 2: Install a prebuilt package
-```bash
-sudo pacman -U clipz-1.3.0-1-any.pkg.tar.zst
-```
-
-### Option 3: One-command user install (no package)
+**Or: one-command user install (no package)**
 ```bash
 ./install-clipz.sh
 ```
@@ -57,7 +70,7 @@ This installs into `~/.local`. If an older system package is also installed, rem
 Clipz has two kinds of keyboard shortcuts, both editable in **Settings → Shortcuts**:
 
 - **In-app shortcuts** work whenever a Clipz window has focus. Any key works, including bare keys.
-- **System-wide hotkeys** work while a game has focus. Turn on **Enable system-wide hotkeys** and keep Clipz running (it lives in the tray when you close the window). To avoid breaking typing everywhere, a system-wide hotkey needs `Ctrl`, `Alt` or `Meta`, or must be an F-key. Bare keys such as `Backspace` stay in-app only, and Settings tells you which is which.
+- **System-wide hotkeys** work while a game has focus (Windows and KDE assign the keys themselves; elsewhere see the options below). Turn on **Enable system-wide hotkeys** and keep Clipz running (it lives in the tray when you close the window). To avoid breaking typing everywhere, a system-wide hotkey needs `Ctrl`, `Alt` or `Meta`, or must be an F-key. Bare keys such as `Backspace` stay in-app only, and Settings tells you which is which.
   - **KDE Plasma**: Clipz assigns the keys in KDE directly (no manual step) and reports conflicts, for example if `Meta+L` is already Lock Session.
   - **Other desktops (GNOME, Hyprland, …)**: uses the XDG GlobalShortcuts portal, which needs the optional `python-dbus` and `python-gobject` packages; your desktop may ask you to confirm the keys.
 
@@ -89,19 +102,21 @@ bindsym Mod1+F8  exec clipz bookmark
 
 These CLI commands need the replay buffer running (start it from the app, or enable the `clipz.service` user unit).
 
-## Enable CS2 Auto-Clipping (GSI)
-Open **Settings → Auto-clip → Install CS2 config** (the folder is found through your Steam libraries), or run:
+## Auto-clipping setup (CS2, Dota 2)
+Nothing to do: Clipz detects the game, writes its config file into the right folder (even on another drive) and keeps it up to date. Check or trigger it any time:
 ```bash
-clipz cs2-gsi-install
+clipz games            # show detected games and their status
+clipz games --install  # set up / repair every detected game now
 ```
-Then restart CS2 once. The config points CS2 at `http://127.0.0.1:7421/gsi`, and the Library's **Auto-clip** card changes from *Waiting for CS2…* to showing your last auto-clip once data arrives.
+or open **Settings → Auto-clip → Supported games**. Then restart the game once so it reads the config. **Dota 2** also needs the launch option `-gamestateintegration` (Steam → right-click Dota 2 → Properties) because Steam doesn't let other programs set it.
 
-If nothing is clipped: check that the replay buffer is **Recording** (sidebar), that the Auto-clip card says *Listening*, and look at **Diagnostics** for the exact state of each source.
+The Library's **Auto-clip** card changes from *Waiting for game data…* to showing your last auto-clip once events arrive. If nothing is clipped: check that the replay buffer is **Recording** (sidebar), that the card says *Listening*, and look at **Diagnostics** for the state of each source. If a game isn't found, add its Steam library under *Extra Steam library folders*.
 
 ## Useful CLI Commands
 ```bash
 clipz app --background                          # Launch the desktop app minimized to the tray
-clipz doctor                                    # Verify CachyOS setup & print hotkeys
+clipz doctor                                    # Verify your setup (recorder, games, hotkeys)
+clipz games --install                           # Detect games and write their auto-clip configs
 clipz ui --open                                 # Open the local web library (http://127.0.0.1:7420)
 clipz list                                      # List saved clips
 clipz trim clip.mp4 --start 5 --end 20          # Fast lossless trim

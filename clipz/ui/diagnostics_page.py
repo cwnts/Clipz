@@ -54,7 +54,7 @@ class DiagnosticsPage(QtWidgets.QWidget):
         self.log.setObjectName("console")
         self.log.setReadOnly(True)
         self.log.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.NoWrap)
-        self.log.setPlaceholderText("Nothing yet. gpu-screen-recorder prints errors here.")
+        self.log.setPlaceholderText("Nothing yet. The recorder prints errors here.")
         root.addWidget(self.log, 1)
 
     def set_report(self, text: str) -> None:

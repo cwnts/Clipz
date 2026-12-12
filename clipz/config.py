@@ -8,6 +8,17 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from .sysinfo import IS_WINDOWS
+
+# Platform-specific default locations.
+_STAGING_DEFAULT = "%LOCALAPPDATA%/Clipz/staging" if IS_WINDOWS else "~/.cache/clipz/staging"
+_MINECRAFT_LOG = "%APPDATA%/.minecraft/logs/latest.log" if IS_WINDOWS else "~/.minecraft/logs/latest.log"
+_CS2_DIR = (
+    "C:/Program Files (x86)/Steam/steamapps/common/Counter-Strike Global Offensive/game/csgo"
+    if IS_WINDOWS
+    else "~/.local/share/Steam/steamapps/common/Counter-Strike Global Offensive/game/csgo"
+)
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "shortcuts": {
         "global_enabled": False,
@@ -26,7 +37,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "general": {
         "clips_dir": "~/Videos/Clipz",
-        "staging_dir": "~/.cache/clipz/staging",
+        "staging_dir": _STAGING_DEFAULT,
         "organize_by_game": True,
         "filename_template": "{game}_{trigger}_{date}_{time}",
         "notify": True,
@@ -55,6 +66,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "audio_tracks": ["default_output", "default_input"],
         "audio_codec": "aac",  # aac | opus
         "audio_bitrate_kbps": 160,
+        "backend": "auto",  # auto | gsr | ffmpeg   (gpu-screen-recorder is Linux-only; ffmpeg works everywhere)
+        "capture_method": "auto",  # Windows ffmpeg capture: auto | ddagrab | gdigrab
+        "ffmpeg_encoder": "auto",  # auto picks NVENC/AMF/QSV when they work, else x264
+        "ffmpeg_input": "",  # advanced: custom ffmpeg video input, e.g. "-re -f lavfi -i testsrc=size=640x360:rate=30"
+        "windows_system_audio": "auto",  # DirectShow loopback device name, "auto" or "none"
+        "windows_mic_device": "",  # DirectShow microphone name (empty = no mic track)
         "only_record_when_gaming": False,
         "game_poll_interval_sec": 3.0,
     },
@@ -68,7 +85,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "gsi_min_multikill": 3,
         "gsi_clip_bomb_defuse": True,
         "gsi_dota_min_kill_streak": 3,
-        "cs2_gsi_config_dir": "~/.local/share/Steam/steamapps/common/Counter-Strike Global Offensive/game/csgo/cfg",
+        "cs2_gsi_config_dir": _CS2_DIR + "/cfg",
+        "auto_install_game_configs": True,
+        "extra_steam_libraries": [],
         "audio_spike_enabled": False,
         "audio_spike_label": "AudioSpike",
         "audio_spike_threshold_db": -6.0,
@@ -78,7 +97,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             {
                 "name": "Counter-Strike 2 Console",
                 "game": "Counter-Strike 2",
-                "path": "~/.local/share/Steam/steamapps/common/Counter-Strike Global Offensive/game/csgo/console.log",
+                "path": _CS2_DIR + "/console.log",
                 "enabled": False,
                 "rules": [
                     {"label": "Ace", "pattern": r"ACE!|scored an ace"},
@@ -88,7 +107,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
             {
                 "name": "Minecraft Latest Log",
                 "game": "Minecraft",
-                "path": "~/.minecraft/logs/latest.log",
+                "path": _MINECRAFT_LOG,
                 "enabled": True,
                 "rules": [
                     {"label": "Advancement", "pattern": r"has made the advancement \[.+\]"},
@@ -117,28 +136,43 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 
+def _win_base(variable: str, fallback: str) -> Path:
+    return Path(os.environ.get(variable) or (Path.home() / fallback))
+
+
 def config_dir() -> Path:
     xdg = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".config"
-    return _migrate_legacy_dir(base / "clipz")
+    if xdg:
+        return _migrate_legacy_dir(Path(xdg) / "clipz")
+    if IS_WINDOWS:
+        return _win_base("APPDATA", "AppData/Roaming") / "Clipz"
+    return _migrate_legacy_dir(Path.home() / ".config" / "clipz")
 
 
 def data_dir() -> Path:
     xdg = os.environ.get("XDG_DATA_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".local" / "share"
-    return _migrate_legacy_dir(base / "clipz")
+    if xdg:
+        return _migrate_legacy_dir(Path(xdg) / "clipz")
+    if IS_WINDOWS:
+        return _win_base("LOCALAPPDATA", "AppData/Local") / "Clipz" / "data"
+    return _migrate_legacy_dir(Path.home() / ".local" / "share" / "clipz")
 
 
 def cache_dir() -> Path:
     xdg = os.environ.get("XDG_CACHE_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".cache"
-    return _migrate_legacy_dir(base / "clipz")
+    if xdg:
+        return _migrate_legacy_dir(Path(xdg) / "clipz")
+    if IS_WINDOWS:
+        return _win_base("LOCALAPPDATA", "AppData/Local") / "Clipz" / "cache"
+    return _migrate_legacy_dir(Path.home() / ".cache" / "clipz")
 
 
 def runtime_dir() -> Path:
     xdg = os.environ.get("XDG_RUNTIME_DIR")
     if xdg:
         return _migrate_legacy_dir(Path(xdg) / "clipz")
+    if IS_WINDOWS:
+        return _win_base("LOCALAPPDATA", "AppData/Local") / "Clipz" / "run"
     return cache_dir() / "run"
 
 

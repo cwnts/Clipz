@@ -17,7 +17,7 @@ import urllib.request
 from unittest.mock import patch
 from pathlib import Path
 
-from clipz import autostart, daemon
+from clipz import autostart, daemon, integrations, sysinfo
 from clipz.autoclip import (
     AutoClipEngine,
     CS2GSIAnalyzer,
@@ -40,7 +40,7 @@ from clipz.config import (
     save_config,
 )
 from clipz.db import ClipDatabase
-from clipz.detector import detect_running_steam_game, lookup_steam_app_name
+from clipz.detector import SteamApp, _steam_app_for_path, detect_running_steam_game, lookup_steam_app_name, steam_apps
 from clipz.global_shortcuts import portal_trigger
 from clipz.namer import build_clip_path, move_and_name_clip, sanitize_segment
 from clipz.overlay import read_auto_clip_event, write_auto_clip_event
@@ -49,6 +49,7 @@ from clipz.recorder import (
     handle_post_save_hook,
     pid_file_path,
     read_recorder_pid,
+    trigger_save_clip,
     write_pending_trigger,
 )
 from clipz.tools import (
@@ -459,6 +460,7 @@ class TestClipz(unittest.TestCase):
 
     # ------------------------------------------------------------------ v1.2 behaviour
 
+    @unittest.skipIf(sysinfo.IS_WINDOWS, "gpu-screen-recorder is Linux-only")
     def test_recorder_pid_must_really_be_gpu_screen_recorder(self) -> None:
         pid_file_path().write_text(str(os.getpid()), encoding="utf-8")
         self.assertIsNone(read_recorder_pid(), "an unrelated live PID must never be signalled")
@@ -588,7 +590,7 @@ class TestClipz(unittest.TestCase):
         self.assertIsNone(daemon.read_daemon_pid())
         impostor = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "clipz", "daemon"])
         try:
-            daemon.lock_path().write_text(str(impostor.pid), encoding="utf-8")
+            daemon.pid_path().write_text(str(impostor.pid), encoding="utf-8")
             self.assertEqual(daemon.read_daemon_pid(), impostor.pid)
             daemon.write_status({"recorder": {"state": "recording"}})
             status = daemon.read_status()
@@ -600,8 +602,9 @@ class TestClipz(unittest.TestCase):
         finally:
             impostor.kill()
             impostor.wait()
-        daemon.lock_path().write_text(str(os.getpid()), encoding="utf-8")
-        self.assertIsNone(daemon.read_daemon_pid(), "a live but unrelated PID is not the daemon")
+        if not sysinfo.IS_WINDOWS:  # Windows can only tell by image name, and the test runner is python.exe too
+            daemon.pid_path().write_text(str(os.getpid()), encoding="utf-8")
+            self.assertIsNone(daemon.read_daemon_pid(), "a live but unrelated PID is not the daemon")
 
     def test_status_descriptions(self) -> None:
         from clipz.ui.status import describe_autoclip, describe_recorder, format_ago, format_duration, live_report
@@ -636,6 +639,7 @@ class TestClipz(unittest.TestCase):
         self.assertEqual(format_duration(62.4), "1:02")
         self.assertEqual(format_duration(3725), "1:02:05")
 
+    @unittest.skipIf(sysinfo.IS_WINDOWS, "XDG autostart is Linux-only")
     def test_autostart_entry(self) -> None:
         self.assertFalse(autostart.is_enabled())
         autostart.set_enabled(True)
@@ -749,6 +753,209 @@ class TestClipz(unittest.TestCase):
             window.close()
             window.hotkeys.shutdown()
             window.overlay_window.close()
+
+
+    # ------------------------------------------------------------------ v2.0: game detection, ffmpeg backend, Windows
+
+    def _fake_steam_library(self, name: str = "lib") -> Path:
+        """A Steam library with Counter-Strike installed (manifest + game folder)."""
+        steamapps = self.root / name / "steamapps"
+        (steamapps / "common" / "Counter-Strike Global Offensive" / "game" / "csgo" / "cfg").mkdir(parents=True)
+        (steamapps / "appmanifest_730.acf").write_text(
+            '"AppState"\n{\n\t"appid"\t\t"730"\n\t"name"\t\t"Counter-Strike 2"\n'
+            '\t"installdir"\t\t"Counter-Strike Global Offensive"\n}\n',
+            encoding="utf-8",
+        )
+        return steamapps
+
+    def test_games_are_detected_and_configured_automatically(self) -> None:
+        library = self._fake_steam_library()
+        (library / "appmanifest_570.acf").write_text(
+            '"AppState"\n{\n\t"appid"\t\t"570"\n\t"name"\t\t"Dota 2"\n\t"installdir"\t\t"dota 2 beta"\n}\n',
+            encoding="utf-8",
+        )
+        (library / "common" / "dota 2 beta" / "game" / "dota").mkdir(parents=True)  # no cfg folder yet
+        cfg = load_config()
+        cfg["autoclip"]["gsi_port"] = 7555
+        apps = steam_apps(library_dirs=[library])
+        self.assertEqual({a.app_id for a in apps}, {"730", "570"})
+
+        with patch("clipz.integrations.steam_apps", return_value=apps):
+            states = {s.integration.key: s for s in integrations.detect(cfg)}
+            self.assertEqual((states["cs2"].state, states["dota2"].state), ("missing", "missing"))
+
+            written = integrations.ensure_all(cfg)
+            self.assertEqual({s.integration.key for s, _p in written}, {"cs2", "dota2"})
+            cs2_cfg = library / "common" / "Counter-Strike Global Offensive" / "game" / "csgo" / "cfg" / integrations.FILENAME
+            dota_cfg = library / "common" / "dota 2 beta" / "game" / "dota" / "cfg" / "gamestate_integration" / integrations.FILENAME
+            self.assertIn(":7555/gsi", cs2_cfg.read_text(encoding="utf-8"))
+            self.assertIn('"hero" "1"', dota_cfg.read_text(encoding="utf-8"))
+            self.assertTrue(all(s.state == "installed" for s in integrations.detect(cfg)))
+            self.assertEqual(integrations.ensure_all(cfg), [], "nothing to do once everything is set up")
+
+            # A changed port makes the config outdated; it is repaired, and a legacy duplicate is removed.
+            legacy = cs2_cfg.with_name("gamestate_integration_cachyclip.cfg")
+            legacy.write_text("old", encoding="utf-8")
+            cfg["autoclip"]["gsi_port"] = 7666
+            self.assertEqual({s.integration.key: s.state for s in integrations.detect(cfg)}["cs2"], "outdated")
+            integrations.ensure_all(cfg)
+            self.assertIn(":7666/gsi", cs2_cfg.read_text(encoding="utf-8"))
+            self.assertFalse(legacy.exists())
+
+        # No games installed -> nothing is touched and nothing is created.
+        with patch("clipz.integrations.steam_apps", return_value=[]):
+            bare = load_config()
+            bare["autoclip"]["cs2_gsi_config_dir"] = ""  # no manual fallback folder either
+            self.assertTrue(all(s.state == "not_installed" for s in integrations.detect(bare)))
+            self.assertEqual(integrations.ensure_all(bare), [])
+
+    def test_steam_libraries_extra_folders_and_exe_ownership(self) -> None:
+        library = self._fake_steam_library("far-away")
+        apps = steam_apps(extra=[str(library.parent)])  # a folder without the 'steamapps' suffix is accepted
+        self.assertIn("730", {a.app_id for a in apps})
+        app = next(a for a in apps if a.app_id == "730")
+        exe = str(app.path / "game" / "bin" / "cs2.exe")
+        with patch("clipz.detector.steam_apps", return_value=[app]):
+            self.assertEqual(_steam_app_for_path(exe).app_id, "730")
+            self.assertIsNone(_steam_app_for_path(str(self.root / "elsewhere" / "game.exe")))
+            self.assertIsNone(_steam_app_for_path(str(app.path) + "-other" + os.sep + "x.exe"), "prefix match must respect folder boundaries")
+
+    def test_sysinfo_process_helpers(self) -> None:
+        self.assertTrue(sysinfo.pid_exists(os.getpid()))
+        self.assertFalse(sysinfo.pid_exists(2_000_000_000))
+        self.assertIn(os.getpid(), sysinfo.list_pids())
+        self.assertIn("python", Path(sysinfo.process_image_path(os.getpid())).name.lower())
+        self.assertIsNone(sysinfo.process_argv(2_000_000_000))
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            self.assertTrue(sysinfo.pid_exists(child.pid))
+            self.assertTrue(sysinfo.terminate_process(child.pid, force=True))
+            child.wait(timeout=10)
+            self.assertFalse(sysinfo.pid_exists(child.pid))
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+    def test_daemon_stop_request_and_pid_file(self) -> None:
+        lock = daemon.DaemonLock()
+        self.assertTrue(lock.acquire())
+        self.assertEqual(daemon.pid_path().read_text(encoding="utf-8"), str(os.getpid()))
+        self.assertFalse(daemon.stop_requested())
+        daemon.stop_path().write_text("stop", encoding="utf-8")
+        self.assertTrue(daemon.stop_requested())
+        lock.release()
+        self.assertFalse(daemon.pid_path().exists(), "the PID file goes away with the lock")
+        again = daemon.DaemonLock()
+        self.assertTrue(again.acquire())
+        self.assertFalse(daemon.stop_requested(), "a stale stop request must not kill a freshly started daemon")
+        again.release()
+
+    def test_ffmpeg_command_builder_and_hotkey_mapping(self) -> None:
+        from clipz.ffbuffer import SEGMENT_SECONDS, build_ffmpeg_buffer_command
+        from clipz.global_shortcuts import windows_hotkey
+
+        cfg = load_config()
+        cfg["recorder"].update(replay_seconds=60, fps=30, resolution="1280x720", audio_tracks=[], quality="12000")
+        cfg["recorder"]["ffmpeg_input"] = "-re -f lavfi -i testsrc=size=640x360:rate=30"
+        cmd = build_ffmpeg_buffer_command(cfg, self.root / "buf", "custom", "libx264")
+        text = " ".join(cmd)
+        self.assertIn("-f lavfi -i testsrc", text)
+        self.assertIn("scale=1280:720", text)
+        self.assertIn("-b:v 12000k", text)
+        self.assertIn(f"-segment_time {SEGMENT_SECONDS}", text)
+        self.assertIn(f"-segment_wrap {60 // SEGMENT_SECONDS + 3}", text)
+        self.assertIn("seg_%03d.ts", text)
+        recording = build_ffmpeg_buffer_command(cfg, self.root / "buf", "custom", "libx264", recording_path=self.root / "r.mp4")
+        self.assertNotIn("segment", " ".join(recording))
+        self.assertEqual(recording[-1], str(self.root / "r.mp4"))
+
+        self.assertEqual(windows_hotkey("Ctrl+Alt+Shift+F12"), (7, 0x7B))
+        self.assertEqual(windows_hotkey("Alt+F10"), (1, 0x79))
+        self.assertEqual(windows_hotkey("Meta+A"), (8, 0x41))
+        self.assertEqual(windows_hotkey("Ctrl+,"), (2, 0xBC))
+        self.assertEqual(windows_hotkey("Ctrl+Alt+Del"), (3, 0x2E))
+        self.assertIsNone(windows_hotkey("Ctrl+K, Ctrl+S"))
+
+    def test_control_channel_requires_the_token(self) -> None:
+        import socket as socket_module
+
+        from clipz.ffbuffer import ControlServer, control_available, control_file, send_control
+
+        self.assertIsNone(send_control({"cmd": "ping"}), "no daemon, no answer")
+        server = ControlServer(lambda request: {"ok": True, "echo": request.get("value")})
+        server.start()
+        try:
+            self.assertTrue(control_available())
+            self.assertEqual(send_control({"cmd": "x", "value": 41})["echo"], 41)
+            port = int(json.loads(control_file().read_text(encoding="utf-8"))["port"])
+            with socket_module.create_connection(("127.0.0.1", port), timeout=3) as conn:
+                conn.sendall(b'{"cmd": "ping", "token": "wrong"}\n')
+                reply = json.loads(conn.makefile("rb").readline())
+            self.assertEqual(reply, {"ok": False, "error": "unauthorized"})
+        finally:
+            server.stop()
+        self.assertFalse(control_file().exists())
+
+    def _ffmpeg_test_config(self, **recorder: object) -> dict:
+        cfg = load_config()
+        cfg["general"].update(clips_dir=str(self.root / "clips"), staging_dir=str(self.root / "staging"), notify=False)
+        cfg["recorder"].update(
+            backend="ffmpeg", replay_seconds=6, fps=30, audio_tracks=[],
+            ffmpeg_input="-re -f lavfi -i testsrc=size=320x180:rate=30", ffmpeg_encoder="libx264", **recorder,
+        )
+        cfg["autoclip"]["log_watchers"] = []
+        return cfg
+
+    def test_ffmpeg_replay_buffer_saves_and_records(self) -> None:
+        from clipz.ffbuffer import FFmpegReplayBuffer
+
+        buffer = FFmpegReplayBuffer(self._ffmpeg_test_config())
+        buffer.start()
+        try:
+            time.sleep(9)  # longer than the 6 s ring, so it has wrapped around
+            self.assertLessEqual(len(buffer._segments()), 6 // 2 + 3 + 1)
+            clip = buffer.save(3)
+            self.assertTrue(clip.is_file())
+            self.assertAlmostEqual(probe_media(clip).duration_sec, 5.0, delta=3.5)
+            self.assertIsNone(buffer.toggle_recording())
+            time.sleep(3)
+            recording = buffer.toggle_recording()
+            self.assertIsNotNone(recording)
+            self.assertGreater(probe_media(recording).duration_sec, 1.5)
+        finally:
+            buffer.stop()
+        self.assertFalse(buffer.is_running())
+        with self.assertRaises(RuntimeError):
+            buffer.save(3)
+
+    def test_daemon_runs_end_to_end_on_the_ffmpeg_backend(self) -> None:
+        cfg = self._ffmpeg_test_config()
+        cfg["autoclip"].update(gsi_enabled=False)
+        save_config(cfg)
+        process = daemon.spawn_daemon()
+        try:
+            deadline = time.time() + 40
+            status = None
+            while time.time() < deadline:
+                status = daemon.read_status()
+                if status and status.get("recorder", {}).get("state") == "recording":
+                    break
+                time.sleep(0.5)
+            self.assertEqual((status or {}).get("recorder", {}).get("state"), "recording", daemon.status_path())
+            time.sleep(5)
+            self.assertTrue(trigger_save_clip(trigger="E2E", seconds=3))
+            deadline = time.time() + 30
+            clips: list[Path] = []
+            while time.time() < deadline and not clips:
+                clips = list((self.root / "clips").rglob("*E2E*.mp4"))
+                time.sleep(0.5)
+            self.assertTrue(clips, "the clip must appear in the library folder, named after its trigger")
+            self.assertTrue(daemon.stop_daemon(timeout=20), "the stop request must shut the daemon down")
+            self.assertIsNone(daemon.read_daemon_pid())
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=10)
 
 
 if __name__ == "__main__":

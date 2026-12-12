@@ -1,4 +1,4 @@
-"""Replay buffer daemon controller using gpu-screen-recorder (primary) with ffmpeg fallback."""
+"""Replay buffer controller: gpu-screen-recorder on Linux, an ffmpeg segment buffer everywhere else."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import sysinfo
 from .config import cache_dir, expand_path, runtime_dir
 from .db import ClipDatabase
 from .detector import detect_active_context
@@ -182,23 +183,24 @@ def read_recorder_log_tail(max_lines: int = 12, *, latest_run_only: bool = False
 
 def _is_recorder_process(pid: int) -> bool:
     """True only if `pid` is really gpu-screen-recorder, so a recycled PID never receives our signals."""
-    if not Path("/proc/self").exists():
-        return True
-    try:
-        argv0 = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0", 1)[0]
-    except OSError:
+    argv = sysinfo.process_argv(pid)
+    if not argv:
         return False
-    return Path(argv0.decode("utf-8", errors="ignore")).name.startswith("gpu-screen-recorder")
+    return Path(argv[0]).name.startswith("gpu-screen-recorder")
 
 
 def read_recorder_pid() -> int | None:
+    """PID of a running gpu-screen-recorder started by Clipz (Linux). None for the ffmpeg backend."""
+    if not sysinfo.IS_LINUX:
+        return None
     pfile = pid_file_path()
     if not pfile.is_file():
         return None
     try:
         pid = int(pfile.read_text(encoding="utf-8").strip())
-        os.kill(pid, 0)
-    except (ValueError, ProcessLookupError, PermissionError, OSError):
+    except (ValueError, OSError):
+        return None
+    if not sysinfo.pid_exists(pid):
         return None
     return pid if _is_recorder_process(pid) else None
 
@@ -237,11 +239,19 @@ def trigger_save_clip(
     before now: the next larger native save length is requested from the recorder and the post-save hook trims
     the clip to the exact window.
     """
-    pid = read_recorder_pid()
-    if pid is None:
-        return False
     if lookback:
         seconds = int(lookback) + 1
+    pid = read_recorder_pid()
+    if pid is None:
+        # ffmpeg backend (Windows, or Linux without gpu-screen-recorder): ask the daemon to save.
+        write_pending_trigger(trigger=trigger, game_override=game_override, trim_seconds=lookback, trim_tail=tail)
+        from .ffbuffer import send_control
+
+        reply = send_control({"cmd": "save", "seconds": seconds})
+        if reply and reply.get("ok"):
+            return True
+        pending_trigger_path().unlink(missing_ok=True)
+        return False
     write_pending_trigger(trigger=trigger, game_override=game_override, trim_seconds=lookback, trim_tail=tail)
     sig = _signal_for_seconds(seconds)
     try:
@@ -255,7 +265,12 @@ def toggle_regular_recording() -> bool:
     """Send SIGRTMIN to start/stop continuous recording alongside replay mode."""
     pid = read_recorder_pid()
     rtmin = getattr(signal, "SIGRTMIN", None)
-    if pid is None or rtmin is None:
+    if pid is None:
+        from .ffbuffer import send_control
+
+        reply = send_control({"cmd": "record_toggle"})
+        return bool(reply and reply.get("ok"))
+    if rtmin is None:
         return False
     write_pending_trigger(trigger="Recording")
     try:
@@ -268,12 +283,18 @@ def toggle_regular_recording() -> bool:
 def take_screenshot(cfg: dict[str, Any]) -> Path:
     """Capture a fast GPU screenshot using gpu-screen-recorder or grim/scrot fallback."""
     ctx = detect_active_context(cfg)
-    staging = expand_path(str(cfg.get("general", {}).get("staging_dir", "~/.cache/clipz/staging")))
+    staging = expand_path(str(cfg.get("general", {}).get("staging_dir", "")))
     staging.mkdir(parents=True, exist_ok=True)
     tmp_shot = staging / f"shot_{int(time.time())}.png"
 
     target = str(cfg.get("recorder", {}).get("capture_target", "screen"))
-    if shutil.which("gpu-screen-recorder"):
+    if sysinfo.IS_WINDOWS or not (shutil.which("gpu-screen-recorder") or shutil.which("grim")):
+        from .ffbuffer import ffmpeg_path, take_ffmpeg_screenshot
+
+        if not ffmpeg_path():
+            raise RuntimeError("No screenshot backend found (install ffmpeg).")
+        take_ffmpeg_screenshot(tmp_shot)
+    elif shutil.which("gpu-screen-recorder"):
         res = subprocess.run(
             ["gpu-screen-recorder", "-w", target, "-o", str(tmp_shot)],
             capture_output=True,
@@ -287,9 +308,6 @@ def take_screenshot(cfg: dict[str, Any]) -> Path:
         res = subprocess.run(["grim", str(tmp_shot)], capture_output=True, text=True, timeout=10.0, check=False)
         if res.returncode != 0 or not tmp_shot.is_file():
             raise RuntimeError(f"grim screenshot failed: {res.stderr.strip()}")
-    else:
-        raise RuntimeError("No screenshot backend found (install gpu-screen-recorder or grim).")
-
     dest = move_and_name_clip(tmp_shot, cfg, game_name=ctx.game_name, trigger="Screenshot")
     notify("Screenshot Saved", f"{ctx.game_name} → {dest.name}", enabled=bool(cfg.get("general", {}).get("notify", True)))
     return dest
@@ -375,7 +393,7 @@ class ReplayDaemon:
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.cfg = cfg
         self.proc: subprocess.Popen[bytes] | None = None
-        self.staging_dir = expand_path(str(cfg.get("general", {}).get("staging_dir", "~/.cache/clipz/staging")))
+        self.staging_dir = expand_path(str(cfg.get("general", {}).get("staging_dir", "")))
 
     def is_running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
@@ -384,7 +402,7 @@ class ReplayDaemon:
     def _stop_orphan() -> None:
         """A previous daemon killed hard leaves its recorder running; stop it before starting a new one."""
         orphan = read_recorder_pid()
-        if orphan is None:
+        if orphan is None or not sysinfo.IS_LINUX:
             return
         for sig, wait_sec in ((signal.SIGINT, 5.0), (signal.SIGKILL, 2.0)):
             try:
@@ -441,3 +459,24 @@ class ReplayDaemon:
                 pass
         self.proc = None
         pid_file_path().unlink(missing_ok=True)
+
+
+def recorder_unavailable_reason(cfg: dict[str, Any] | None = None) -> str | None:
+    """A human-readable reason no replay backend can run here, or None when one can."""
+    if sysinfo.IS_LINUX and shutil.which("gpu-screen-recorder"):
+        return None
+    if shutil.which("ffmpeg"):
+        return None
+    if sysinfo.IS_WINDOWS:
+        return "ffmpeg was not found. Reinstall Clipz (it bundles ffmpeg) or run: winget install Gyan.FFmpeg"
+    return "No recorder found. Install gpu-screen-recorder (recommended): sudo pacman -S gpu-screen-recorder"
+
+
+def create_replay_backend(cfg: dict[str, Any]) -> Any:
+    """gpu-screen-recorder on Linux when present, otherwise the ffmpeg segment buffer."""
+    backend = str(cfg.get("recorder", {}).get("backend", "auto"))
+    if sysinfo.IS_LINUX and shutil.which("gpu-screen-recorder") and backend in ("auto", "gsr"):
+        return ReplayDaemon(cfg)
+    from .ffbuffer import FFmpegReplayBuffer
+
+    return FFmpegReplayBuffer(cfg)

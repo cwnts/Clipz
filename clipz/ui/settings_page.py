@@ -11,9 +11,9 @@ from typing import Any
 from PyQt6 import QtCore, QtWidgets
 
 from .. import autostart
-from ..autoclip import install_cs2_gsi_config
+from .. import integrations
 from ..config import DEFAULT_CONFIG, expand_path
-from ..detector import find_cs2_cfg_dir
+from ..sysinfo import IS_WINDOWS
 from ..global_shortcuts import (
     HOTKEY_LABELS,
     HotkeyState,
@@ -36,6 +36,23 @@ _SECTIONS = [
     ("overlay", "Game bar", "gamepad"),
     ("shortcuts", "Shortcuts", "keyboard"),
 ]
+
+
+class _GamesWorker(QtCore.QThread):
+    """Scans Steam libraries off the UI thread (they can live on a sleeping external drive)."""
+
+    done = QtCore.pyqtSignal(list)
+
+    def __init__(self, cfg: dict[str, Any], parent: QtCore.QObject | None = None) -> None:
+        super().__init__(parent)
+        self._cfg = cfg
+
+    def run(self) -> None:
+        try:
+            results = integrations.detect(self._cfg)
+        except Exception:  # noqa: BLE001 (a scan problem must not break the settings page)
+            results = []
+        self.done.emit(results)
 
 
 @dataclass
@@ -270,14 +287,15 @@ class SettingsPage(QtWidgets.QWidget):
                 control_width=140,
             )
         )
-        buffer.add_row(
-            setting_row(
-                "Buffer storage",
-                "RAM is fastest and spares your SSD. Disk allows very long buffers.",
-                self._combo("recorder", "replay_storage", ["ram", "disk"]),
-                control_width=140,
+        if not IS_WINDOWS:
+            buffer.add_row(
+                setting_row(
+                    "Buffer storage",
+                    "RAM is fastest and spares your SSD. Disk allows very long buffers.",
+                    self._combo("recorder", "replay_storage", ["ram", "disk"]),
+                    control_width=140,
+                )
             )
-        )
         buffer.add_row(
             setting_row(
                 "Only record while a game is running",
@@ -290,30 +308,31 @@ class SettingsPage(QtWidgets.QWidget):
         video.add_row(
             setting_row("Frame rate", "", self._spin("recorder", "fps", 15, 240, " fps"), control_width=140)
         )
-        video.add_row(
-            setting_row(
-                "Video codec",
-                "H.264 is the most compatible. HEVC/AV1 give smaller files on supported GPUs.",
-                self._combo("recorder", "codec", ["h264", "hevc", "av1", "auto"]),
-                control_width=140,
+        if not IS_WINDOWS:
+            video.add_row(
+                setting_row(
+                    "Video codec",
+                    "H.264 is the most compatible. HEVC/AV1 give smaller files on supported GPUs.",
+                    self._combo("recorder", "codec", ["h264", "hevc", "av1", "auto"]),
+                    control_width=140,
+                )
             )
-        )
-        video.add_row(
-            setting_row(
-                "Container",
-                "",
-                self._combo("recorder", "container", ["mp4", "mkv"]),
-                control_width=140,
+            video.add_row(
+                setting_row(
+                    "Container",
+                    "",
+                    self._combo("recorder", "container", ["mp4", "mkv"]),
+                    control_width=140,
+                )
             )
-        )
-        video.add_row(
-            setting_row(
-                "Bitrate mode",
-                "CBR is recommended for replay buffers because it keeps RAM use predictable.",
-                self._combo("recorder", "bitrate_mode", ["cbr", "vbr", "qp"]),
-                control_width=140,
+            video.add_row(
+                setting_row(
+                    "Bitrate mode",
+                    "CBR is recommended for replay buffers because it keeps RAM use predictable.",
+                    self._combo("recorder", "bitrate_mode", ["cbr", "vbr", "qp"]),
+                    control_width=140,
+                )
             )
-        )
         video.add_row(
             setting_row(
                 "Bitrate / quality",
@@ -330,14 +349,15 @@ class SettingsPage(QtWidgets.QWidget):
                 control_width=170,
             )
         )
-        video.add_row(
-            setting_row(
-                "Capture target",
-                "screen, focused, portal (Wayland screen-cast picker) or a monitor name such as DP-1.",
-                self._combo("recorder", "capture_target", ["screen", "focused", "portal"], editable=True),
-                control_width=170,
+        if not IS_WINDOWS:
+            video.add_row(
+                setting_row(
+                    "Capture target",
+                    "screen, focused, portal (Wayland screen-cast picker) or a monitor name such as DP-1.",
+                    self._combo("recorder", "capture_target", ["screen", "focused", "portal"], editable=True),
+                    control_width=170,
+                )
             )
-        )
         video.add_row(
             setting_row("Capture mouse cursor", "", self._toggle("recorder", "capture_cursor"))
         )
@@ -367,7 +387,62 @@ class SettingsPage(QtWidgets.QWidget):
         )
         note = QtWidgets.QLabel("Restart of the replay buffer is automatic when you save capture changes.")
         note.setObjectName("mutedText")
+        if IS_WINDOWS:
+            return self._pane(buffer, video, self._windows_capture_card(), audio, note)
         return self._pane(buffer, video, audio, note)
+
+    def _windows_capture_card(self) -> SettingsCard:
+        card = SettingsCard(
+            "Windows capture",
+            "How the screen and sound are captured. The defaults work for most PCs.",
+            "monitor",
+        )
+        card.add_row(
+            setting_row(
+                "Screen capture method",
+                "ddagrab is fastest (uses the GPU). gdigrab is the compatible fallback. Auto picks the best that works.",
+                self._combo("recorder", "capture_method", ["auto", "ddagrab", "gdigrab"]),
+                control_width=160,
+            )
+        )
+        self.s_win_system_audio = self._combo("recorder", "windows_system_audio", ["auto", "none"], editable=True)
+        self.s_win_mic = self._combo("recorder", "windows_mic_device", [""], editable=True)
+        card.add_row(
+            setting_row(
+                "Game & system audio device",
+                "A loopback device such as Stereo Mix or virtual-audio-capturer. Auto finds one if it exists.",
+                self.s_win_system_audio,
+                control_width=260,
+            )
+        )
+        card.add_row(
+            setting_row(
+                "Microphone device",
+                "Leave empty to record without a microphone track.",
+                self.s_win_mic,
+                control_width=260,
+            )
+        )
+        detect = QtWidgets.QPushButton("Detect audio devices")
+        detect.clicked.connect(self._detect_audio_devices)
+        card.add_row(setting_row("Audio devices", "Fills the two lists above with what Windows reports.", detect))
+        return card
+
+    def _detect_audio_devices(self) -> None:
+        from ..ffbuffer import list_dshow_audio_devices
+
+        devices = list_dshow_audio_devices()
+        if not devices:
+            self.notify.emit("No DirectShow audio devices found. Is ffmpeg available?", "error")
+            return
+        for combo, extras in ((self.s_win_system_audio, ["auto", "none"]), (self.s_win_mic, [""])):
+            current = combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems([*extras, *devices])
+            combo.setCurrentText(current)
+            combo.blockSignals(False)
+        self.notify.emit(f"Found {len(devices)} audio device{'s' if len(devices) != 1 else ''}.", "success")
 
     def _build_library(self) -> QtWidgets.QWidget:
         files = SettingsCard("Clip library", "Where clips live and how they are organized.", "folder")
@@ -442,6 +517,39 @@ class SettingsPage(QtWidgets.QWidget):
             )
         )
 
+        games = SettingsCard(
+            "Supported games",
+            "Clipz finds your games (on any drive) and sets up the config file each one needs, so you don't have to.",
+            "gamepad",
+        )
+        games.add_row(
+            setting_row(
+                "Set up supported games automatically",
+                "Creates or repairs each game's config whenever Clipz runs, including after you install a new game.",
+                self._toggle("autoclip", "auto_install_game_configs"),
+            )
+        )
+        self.games_host = QtWidgets.QWidget()
+        self.games_layout = QtWidgets.QVBoxLayout(self.games_host)
+        self.games_layout.setContentsMargins(0, 4, 0, 4)
+        self.games_layout.setSpacing(0)
+        self.games_layout.addWidget(self._games_placeholder("Looking for games…"))
+        games.add_row(self.games_host)
+        self.s_extra_libraries = QtWidgets.QLineEdit()
+        self.s_extra_libraries.setPlaceholderText("D:\\SteamLibrary, /mnt/games/SteamLibrary")
+        self.s_extra_libraries.textChanged.connect(self._on_edited)
+        games.add_row(
+            setting_row(
+                "Extra Steam library folders",
+                "Only needed if a game isn't found. Separate several folders with commas.",
+                self.s_extra_libraries,
+                control_width=300,
+            )
+        )
+        rescan = QtWidgets.QPushButton("Rescan games")
+        rescan.clicked.connect(self.refresh_games)
+        games.add_row(setting_row("Rescan", "Look again after installing a game or changing folders.", rescan))
+
         gsi = SettingsCard(
             "Game-state integration",
             "Counter-Strike 2 and Dota 2 report kills straight to Clipz on this computer.",
@@ -488,27 +596,6 @@ class SettingsPage(QtWidgets.QWidget):
                 control_width=140,
             )
         )
-        self.s_cs2_dir = self._line("autoclip", "cs2_gsi_config_dir", "CS2 cfg folder", DEFAULT_CONFIG["autoclip"]["cs2_gsi_config_dir"])
-        self.s_cs2_dir.textChanged.connect(self._refresh_cs2_hint)
-        browse_cs2 = QtWidgets.QPushButton("Browse…")
-        browse_cs2.clicked.connect(lambda: self._browse_dir(self.s_cs2_dir, "Select the Counter-Strike 2 cfg folder"))
-        cs2_row = setting_row("CS2 config folder", "")
-        cs2_row.layout().addWidget(self._path_row(self.s_cs2_dir, browse_cs2))
-        cs2_row.layout().itemAt(1).widget().setFixedWidth(380)
-        gsi.add_row(cs2_row)
-        install_row = QtWidgets.QWidget()
-        install_layout = QtWidgets.QHBoxLayout(install_row)
-        install_layout.setContentsMargins(0, 13, 0, 13)
-        install_layout.setSpacing(16)
-        self.cs2_hint = QtWidgets.QLabel("")
-        self.cs2_hint.setObjectName("settingHint")
-        self.cs2_hint.setWordWrap(True)
-        install = QtWidgets.QPushButton("Install CS2 config")
-        install.setProperty("primary", "true")
-        install.clicked.connect(self._install_cs2)
-        install_layout.addWidget(self.cs2_hint, 1)
-        install_layout.addWidget(install)
-        gsi.add_row(install_row)
 
         logs = SettingsCard(
             "Game log watchers",
@@ -589,7 +676,7 @@ class SettingsPage(QtWidgets.QWidget):
         )
         note.setObjectName("mutedText")
         note.setWordWrap(True)
-        return self._pane(engine, gsi, logs, audio, note)
+        return self._pane(engine, games, gsi, logs, audio, note)
 
     def _build_overlay(self) -> QtWidgets.QWidget:
         card = SettingsCard(
@@ -726,8 +813,7 @@ class SettingsPage(QtWidgets.QWidget):
 
             self._watchers = copy.deepcopy(cfg.get("autoclip", {}).get("log_watchers", []))
             self._refresh_watchers()
-            self._autofill_cs2_dir()
-            self._refresh_cs2_hint()
+            self.s_extra_libraries.setText(", ".join(str(p) for p in cfg.get("autoclip", {}).get("extra_steam_libraries", [])))
             self._refresh_shortcut_rows()
         finally:
             self._loading = False
@@ -745,6 +831,9 @@ class SettingsPage(QtWidgets.QWidget):
             tracks.insert(1 if self.s_audio_system.isChecked() else 0, "default_input")
         cfg["recorder"]["audio_tracks"] = tracks
         cfg["autoclip"]["log_watchers"] = copy.deepcopy(self._watchers)
+        cfg["autoclip"]["extra_steam_libraries"] = [
+            part.strip() for part in self.s_extra_libraries.text().split(",") if part.strip()
+        ]
         cfg["shortcuts"] = {
             **{action: row.sequence() for action, row in self._shortcut_rows.items()},
             "global_enabled": self.s_global.isChecked(),
@@ -822,49 +911,92 @@ class SettingsPage(QtWidgets.QWidget):
             else:
                 row.set_status("inapp", "In-app", state.detail)
 
-    # ------------------------------------------------------------------ CS2 / watchers
+    # ------------------------------------------------------------------ games / watchers
 
-    def _autofill_cs2_dir(self) -> None:
-        current = expand_path(self.s_cs2_dir.text().strip() or "")
-        if not current.is_dir():
-            detected = find_cs2_cfg_dir()
-            if detected is not None:
-                self.s_cs2_dir.setText(str(detected))
+    _STATE_CHIPS = {
+        "installed": ("active", "Set up"),
+        "outdated": ("pending", "Needs update"),
+        "missing": ("conflict", "Not set up"),
+        "not_installed": ("inapp", "Not installed"),
+    }
 
-    def _refresh_cs2_hint(self, *_args: Any) -> None:
-        text = self.s_cs2_dir.text().strip()
-        folder = Path(os.path.expandvars(text)).expanduser() if text else None
-        if folder is not None and folder.is_dir():
-            if (folder / "gamestate_integration_clipz.cfg").is_file():
-                message, name = "Installed. CS2 is set up to report kills to Clipz.", "settingHint"
-            else:
-                message, name = "Folder found. Install the config, then restart CS2 once.", "settingHint"
-        else:
-            message, name = "Folder not found. Pick CS2's game/csgo/cfg folder, or install CS2 first.", "warnText"
-        self.cs2_hint.setText(message)
-        self.cs2_hint.setObjectName(name)
-        repolish(self.cs2_hint)
+    @staticmethod
+    def _games_placeholder(text: str) -> QtWidgets.QLabel:
+        label = QtWidgets.QLabel(text)
+        label.setObjectName("settingHint")
+        label.setContentsMargins(0, 10, 0, 10)
+        return label
 
-    def _install_cs2(self) -> None:
-        text = self.s_cs2_dir.text().strip() or str(DEFAULT_CONFIG["autoclip"]["cs2_gsi_config_dir"])
-        target = expand_path(text)
-        if not target.is_dir():
-            answer = QtWidgets.QMessageBox.question(
-                self,
-                "Create folder?",
-                f"{target}\n\ndoes not exist. Create it and install the config anyway?",
-            )
-            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
-                return
-        host = self._read(next(b for b in self._bindings if b.key == "gsi_host"))
-        port = int(self._read(next(b for b in self._bindings if b.key == "gsi_port")))
-        try:
-            written = install_cs2_gsi_config(target, host, port)
-        except OSError as exc:
-            QtWidgets.QMessageBox.warning(self, "CS2 setup failed", str(exc))
+    def refresh_games(self) -> None:
+        """Rescan for supported games in the background."""
+        if getattr(self, "_games_worker", None) is not None and self._games_worker.isRunning():
             return
-        self._refresh_cs2_hint()
-        self.notify.emit(f"CS2 config installed ({written.name}). Restart CS2 once to apply it.", "success")
+        self._games_worker = _GamesWorker(self.collect(), self)
+        self._games_worker.done.connect(self._show_games)
+        self._games_worker.start()
+
+    def shutdown(self) -> None:
+        worker = getattr(self, "_games_worker", None)
+        if worker is not None:
+            worker.wait(15000)
+
+    def _show_games(self, results: list[Any]) -> None:
+        while self.games_layout.count():
+            item = self.games_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        if not results:
+            self.games_layout.addWidget(self._games_placeholder("No supported games were found."))
+            return
+        for status in results:
+            self.games_layout.addWidget(self._game_row(status))
+
+    def _game_row(self, status: Any) -> QtWidgets.QWidget:
+        row = QtWidgets.QWidget()
+        layout = QtWidgets.QHBoxLayout(row)
+        layout.setContentsMargins(0, 10, 0, 10)
+        layout.setSpacing(16)
+        text = QtWidgets.QVBoxLayout()
+        text.setSpacing(3)
+        head = QtWidgets.QHBoxLayout()
+        head.setSpacing(10)
+        title = QtWidgets.QLabel(status.name)
+        title.setObjectName("settingTitle")
+        state, label = self._STATE_CHIPS[status.state]
+        chip = QtWidgets.QLabel(label)
+        chip.setObjectName("statusChip")
+        chip.setProperty("state", state)
+        head.addWidget(title)
+        head.addWidget(chip)
+        head.addStretch()
+        text.addLayout(head)
+        hint_text = integrations.describe_path(status.install_path) or "Install the game through Steam and Clipz will find it."
+        if status.found and status.integration.note:
+            hint_text += "\n" + status.integration.note
+        hint = QtWidgets.QLabel(hint_text)
+        hint.setObjectName("settingHint")
+        hint.setWordWrap(True)
+        hint.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        text.addWidget(hint)
+        layout.addLayout(text, 1)
+        if status.found and status.state != "installed":
+            button = QtWidgets.QPushButton("Update" if status.state == "outdated" else "Set up")
+            button.setProperty("primary", "true")
+            button.clicked.connect(lambda _c=False, st=status: self._install_game(st))
+            layout.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
+        return row
+
+    def _install_game(self, status: Any) -> None:
+        cfg = self.collect()
+        try:
+            written = integrations.install(
+                status, str(cfg["autoclip"]["gsi_host"]), int(cfg["autoclip"]["gsi_port"])
+            )
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(self, f"{status.name} setup failed", str(exc))
+            return
+        self.notify.emit(f"{status.name} is set up ({written.name}). {status.integration.note}", "success")
+        self.refresh_games()
 
     def _refresh_watchers(self) -> None:
         self.watchers_list.clear()

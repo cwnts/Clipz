@@ -39,7 +39,7 @@ if command -v update-desktop-database >/dev/null 2>&1; then
 fi
 
 echo ""
-echo "==> Clipz 1.3.0 installed! Launch 'Clipz' from your KDE Application Launcher or run:"
+echo "==> Clipz 2.0.0 installed! Launch 'Clipz' from your KDE Application Launcher or run:"
 echo "  clipz-app"
 echo "Enable background replay buffer on login:"
 echo "  systemctl --user enable --now clipz.service"

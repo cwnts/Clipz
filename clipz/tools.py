@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
 import subprocess
 import tempfile
@@ -13,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import sysinfo
 from .config import cache_dir
 from .db import ClipDatabase
 
@@ -29,7 +31,12 @@ class MediaInfo:
 
 def notify(title: str, body: str, *, enabled: bool = True) -> None:
     """Send a lightweight desktop notification via libnotify if available."""
-    if not enabled or not shutil.which("notify-send"):
+    if not enabled:
+        return
+    if sysinfo.IS_WINDOWS:
+        _notify_windows(title, body)
+        return
+    if not shutil.which("notify-send"):
         return
     try:
         subprocess.run(
@@ -40,6 +47,27 @@ def notify(title: str, body: str, *, enabled: bool = True) -> None:
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _notify_windows(title: str, body: str) -> None:
+    """A tray balloon notification through PowerShell (no extra dependencies; text passed via the environment)."""
+    script = (
+        "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; "
+        "$n = New-Object System.Windows.Forms.NotifyIcon; $n.Icon = [System.Drawing.SystemIcons]::Information; "
+        "$n.BalloonTipTitle = $env:CLIPZ_NOTIFY_TITLE; $n.BalloonTipText = $env:CLIPZ_NOTIFY_BODY; "
+        "$n.Visible = $true; $n.ShowBalloonTip(4000); Start-Sleep -Seconds 5; $n.Dispose()"
+    )
+    try:
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script],
+            env={**os.environ, "CLIPZ_NOTIFY_TITLE": title, "CLIPZ_NOTIFY_BODY": body},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **sysinfo.no_window_kwargs(),
+        )
+    except OSError:
         pass
 
 

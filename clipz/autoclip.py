@@ -181,6 +181,28 @@ def generate_cs2_gsi_config(host: str = "127.0.0.1", port: int = 7421) -> str:
 '''
 
 
+def generate_dota2_gsi_config(host: str = "127.0.0.1", port: int = 7421) -> str:
+    """Generate a ready-to-drop Valve KeyValues GSI config for Dota 2 (needs the -gamestateintegration launch option)."""
+    return f'''"Clipz Auto-Clipper"
+{{
+    "uri" "http://{host}:{port}/gsi"
+    "timeout" "5.0"
+    "buffer" "0.1"
+    "throttle" "0.2"
+    "heartbeat" "30.0"
+    "data"
+    {{
+        "provider" "1"
+        "map" "1"
+        "player" "1"
+        "hero" "1"
+        "abilities" "1"
+        "items" "1"
+    }}
+}}
+'''
+
+
 def install_cs2_gsi_config(target_dir: Path, host: str = "127.0.0.1", port: int = 7421) -> Path:
     """Write the Clipz GSI config into a CS2 cfg folder and retire the pre-rename duplicate."""
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -423,7 +445,11 @@ class AutoClipEngine:
             device = "@DEFAULT_SOURCE@" if source in ("", "@DEFAULT_AUDIO_SOURCE@") else source
             cmd = ["parec", "--format=s16le", "--rate=16000", "--channels=1", f"--device={device}"]
         if not cmd:
-            self._audio_state["error"] = "Install pipewire (pw-record) or pulseaudio-utils (parec)"
+            self._audio_state["error"] = (
+                "Audio spike clipping isn't available on Windows yet"
+                if sys.platform == "win32"
+                else "Install pipewire (pw-record) or pulseaudio-utils (parec)"
+            )
             return
 
         # 100ms chunks at 16kHz 16-bit mono = 3200 bytes

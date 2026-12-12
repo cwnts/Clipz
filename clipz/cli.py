@@ -14,13 +14,14 @@ from typing import Any
 from . import __version__
 from .autoclip import AutoClipEngine, install_cs2_gsi_config
 from .config import config_path, expand_path, load_config
-from .daemon import DaemonLock, write_status
+from .daemon import DaemonLock, stop_requested, write_status
 from .db import ClipDatabase
 from .detector import detect_active_context, find_cs2_cfg_dir
 from .doctor import run_doctor
 from .overlay import write_auto_clip_event
 from .recorder import (
-    ReplayDaemon,
+    _trim_to_window,
+    create_replay_backend,
     handle_post_save_hook,
     read_recorder_log_tail,
     take_screenshot,
@@ -38,13 +39,50 @@ from .tools import (
 from .webui import create_ui_server
 
 
+def _start_control_server(replay: Any, cfg: dict[str, Any]) -> Any:
+    """The ffmpeg backend is controlled through a loopback server (gpu-screen-recorder uses signals instead)."""
+    from .ffbuffer import ControlServer, FFmpegReplayBuffer
+
+    if not isinstance(replay, FFmpegReplayBuffer):
+        return None
+
+    def _finish(path: Path, clip_type: str, keep_seconds: float | None) -> None:
+        try:
+            if keep_seconds:
+                _trim_to_window(path, float(keep_seconds), 0.0)
+            handle_post_save_hook(path, clip_type, cfg)
+        except Exception as exc:  # noqa: BLE001 (report, never crash the daemon)
+            print(f"[clipz] Could not finish saving {path.name}: {exc}", file=sys.stderr, flush=True)
+
+    def _handle(request: dict[str, Any]) -> dict[str, Any]:
+        command = request.get("cmd")
+        if command == "ping":
+            return {"ok": True}
+        if command == "save":
+            seconds = request.get("seconds")
+            path = replay.save(float(seconds) if seconds else None)
+            threading.Thread(target=_finish, args=(path, "replay", seconds), daemon=True, name="clipz-save").start()
+            return {"ok": True, "file": path.name}
+        if command == "record_toggle":
+            finished = replay.toggle_recording()
+            if finished is not None:
+                threading.Thread(target=_finish, args=(finished, "regular", None), daemon=True, name="clipz-save").start()
+            return {"ok": True, "recording": replay.is_recording()}
+        return {"ok": False, "error": f"unknown command {command!r}"}
+
+    server = ControlServer(_handle)
+    server.start()
+    return server
+
+
 def _cmd_daemon(cfg: dict[str, Any], with_ui: bool) -> int:
     lock = DaemonLock()
     if not lock.acquire():
         print("[clipz] A Clipz daemon is already running; nothing to do.", file=sys.stderr, flush=True)
         return 0
 
-    replay = ReplayDaemon(cfg)
+    replay = create_replay_backend(cfg)
+    control = _start_control_server(replay, cfg)
     stop_event = threading.Event()
 
     def _on_auto_trigger(game: str, label: str, lookback: float | None = None, tail: float | None = None) -> None:
@@ -65,8 +103,13 @@ def _cmd_daemon(cfg: dict[str, Any], with_ui: bool) -> int:
     def _handle_sig(_signum: int, _frame: Any) -> None:
         stop_event.set()
 
-    signal.signal(signal.SIGINT, _handle_sig)
-    signal.signal(signal.SIGTERM, _handle_sig)
+    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _handle_sig)
+            except (OSError, ValueError):
+                pass
 
     only_when_gaming = bool(cfg.get("recorder", {}).get("only_record_when_gaming", False))
     poll_sec = max(1.0, float(cfg.get("recorder", {}).get("game_poll_interval_sec", 3.0)))
@@ -103,6 +146,18 @@ def _cmd_daemon(cfg: dict[str, Any], with_ui: bool) -> int:
             }
         )
 
+    def _ensure_game_configs() -> None:
+        if not cfg.get("autoclip", {}).get("auto_install_game_configs", True):
+            return
+        from . import integrations
+
+        try:
+            for status, path in integrations.ensure_all(cfg):
+                print(f"[clipz] Set up {status.name} auto-clipping: {path}", flush=True)
+        except Exception as exc:  # noqa: BLE001 (game detection must never take the recorder down)
+            print(f"[clipz] Game detection failed: {exc}", file=sys.stderr, flush=True)
+
+    last_game_scan = 0.0
     try:
         autoclip.start()
         if with_ui:
@@ -119,6 +174,9 @@ def _cmd_daemon(cfg: dict[str, Any], with_ui: bool) -> int:
         was_running = False
         while not stop_event.is_set():
             now = time.monotonic()
+            if now - last_game_scan >= 60.0:
+                last_game_scan = now
+                _ensure_game_configs()
             if only_when_gaming and now - last_detect >= poll_sec:
                 last_detect = now
                 ctx = detect_active_context(cfg)
@@ -161,8 +219,12 @@ def _cmd_daemon(cfg: dict[str, Any], with_ui: bool) -> int:
                     print("[clipz] No game active → replay paused to save resources", flush=True)
 
             _publish()
+            if stop_requested():
+                stop_event.set()
             stop_event.wait(1.0)
     finally:
+        if control is not None:
+            control.stop()
         autoclip.stop()
         replay.stop()
         if ui_server:
@@ -235,6 +297,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("doctor", help="Check CachyOS dependencies, compositor, and print hotkey setup")
     sub.add_parser("config-path", help="Print path to active config.toml")
 
+    gm = sub.add_parser("games", help="Detect supported games (CS2, Dota 2) and set up their auto-clip config files")
+    gm.add_argument("--install", action="store_true", help="Create or repair the config of every detected game")
+
     gsi = sub.add_parser("cs2-gsi-install", help="Install CS2 Game State Integration config for auto-clipping")
     gsi.add_argument(
         "--csgo-cfg-dir",
@@ -251,6 +316,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from . import sysinfo
+
+    sysinfo.setup_bundled_tools()
     parser = build_parser()
     args = parser.parse_args(argv)
     cfg = load_config()
@@ -342,6 +410,20 @@ def main(argv: list[str] | None = None) -> int:
         removed = enforce_storage_quota(db, float(cfg["general"]["max_storage_gb"]), dry_run=args.dry_run)
         verb = "Would prune" if args.dry_run else "Pruned"
         print(f"{verb} {len(removed)} old non-favorited clip(s).")
+        return 0
+    if args.command == "games":
+        from . import integrations
+
+        if args.install:
+            for status, path in integrations.ensure_all(cfg):
+                print(f"Set up {status.name}: {path}")
+        for status in integrations.detect(cfg):
+            where = f"  {status.install_path}" if status.install_path else ""
+            print(f"{status.name:<20} {integrations.STATE_LABELS[status.state]:<14}{where}")
+            if status.found and status.state != "installed":
+                print(f"{'':<20} run: clipz games --install")
+            elif status.found and status.integration.note:
+                print(f"{'':<20} note: {status.integration.note}")
         return 0
     if args.command == "cs2-gsi-install":
         if args.csgo_cfg_dir is not None:

@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
-from .. import __version__, autostart, daemon
+from .. import __version__, autostart, daemon, integrations
 from ..config import expand_path, load_config, save_config
 from ..db import ClipDatabase
 from ..detector import detect_active_context
@@ -18,7 +18,13 @@ from ..doctor import run_doctor
 from ..global_shortcuts import HOTKEY_LABELS, GlobalHotkeys
 from ..namer import sanitize_segment
 from ..overlay import read_auto_clip_event
-from ..recorder import read_recorder_log_tail, take_screenshot, toggle_regular_recording, trigger_save_clip
+from ..recorder import (
+    read_recorder_log_tail,
+    recorder_unavailable_reason,
+    take_screenshot,
+    toggle_regular_recording,
+    trigger_save_clip,
+)
 from ..tools import (
     compress_for_target_size,
     enforce_storage_quota,
@@ -108,6 +114,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
 
         self._build_tray()
         self.settings_page.load(self.cfg)
+        self.settings_page.refresh_games()
         self._build_shortcuts()
         self._apply_hotkeys()
         self._reload_library()
@@ -123,6 +130,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
         self._overlay_timer.timeout.connect(self._poll_overlay_event)
         self._overlay_timer.start(700)
         QtCore.QTimer.singleShot(800, self._autostart_daemon)
+        QtCore.QTimer.singleShot(1500, self._auto_setup_games)
 
     # ------------------------------------------------------------------ UI construction
 
@@ -471,6 +479,22 @@ class ClipzWindow(QtWidgets.QMainWindow):
         else:
             self._notify("Start the replay buffer before toggling recording.", "error", 5000)
 
+    # ------------------------------------------------------------------ games
+
+    def _auto_setup_games(self) -> None:
+        """Create or repair supported games' config files (CS2, Dota 2) once at startup."""
+        if not self.cfg.get("autoclip", {}).get("auto_install_game_configs", True):
+            return
+        cfg = self.cfg
+
+        def done(written: list[Any]) -> None:
+            if written:
+                names = ", ".join(status.name for status, _path in written)
+                self._notify(f"Auto-clipping set up for {names}. Restart the game once to apply it.", "success", 7000)
+                self.settings_page.refresh_games()
+
+        self._run_task(lambda: integrations.ensure_all(cfg), done, on_error=lambda _m: None)
+
     # ------------------------------------------------------------------ replay buffer (daemon)
 
     def _autostart_daemon(self) -> None:
@@ -491,8 +515,9 @@ class ClipzWindow(QtWidgets.QMainWindow):
     def _start_daemon(self) -> None:
         if self._daemon_busy or daemon.read_daemon_pid() is not None:
             return
-        if not shutil.which("gpu-screen-recorder"):
-            self._notify("gpu-screen-recorder is missing. Install it with: sudo pacman -S gpu-screen-recorder", "error", 7000)
+        problem = recorder_unavailable_reason(self.cfg)
+        if problem:
+            self._notify(problem, "error", 8000)
             return
         try:
             self._daemon_proc = daemon.spawn_daemon()
@@ -1008,6 +1033,8 @@ class ClipzWindow(QtWidgets.QMainWindow):
             or previous.get("general", {}).get("staging_dir") != updated.get("general", {}).get("staging_dir")
         )
         self.settings_page.load(self.cfg)
+        self.settings_page.refresh_games()
+        QtCore.QTimer.singleShot(6000, self.settings_page.refresh_games)  # after the engine rewrote any configs
         self._reload_library()
         self._update_status_widgets()
 
@@ -1047,11 +1074,17 @@ class ClipzWindow(QtWidgets.QMainWindow):
         self.hotkeys.shutdown()
         proc = self._daemon_proc
         if proc is not None and proc.poll() is None:
-            # Only an engine this window started is stopped; a systemd-managed one keeps running.
-            proc.terminate()
+            # Only an engine this window started is stopped; a systemd-managed one keeps running. Ask it to
+            # shut down properly (it stops the recorder); a hard kill would orphan ffmpeg on Windows.
+            try:
+                daemon.stop_path().write_text("stop", encoding="utf-8")
+                proc.wait(timeout=12)
+            except (OSError, subprocess.TimeoutExpired):
+                proc.terminate()
         for worker in list(self._workers):
             worker.wait(20000)  # never exit with a thread still running
         self.editor_page.shutdown()
+        self.settings_page.shutdown()
         self._ui_settings.setValue("geometry", self.saveGeometry())
         QtWidgets.QApplication.quit()
 

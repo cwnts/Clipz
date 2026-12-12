@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
-import os
+import getpass
+import re
 import signal
 import sys
 import traceback
 from pathlib import Path
 
+from . import sysinfo
 from .theme import CLIPZ_ICON_SVG, PALETTE, build_stylesheet
 
 
@@ -22,6 +24,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 def launch_desktop_app(argv: list[str] | None = None) -> int:
     """Launch the Clipz desktop application with system-tray integration."""
     args = _parse_args(sys.argv[1:] if argv is None else argv)
+    sysinfo.setup_bundled_tools()
     try:
         from PyQt6 import QtCore, QtGui, QtNetwork, QtWidgets
 
@@ -45,7 +48,7 @@ def launch_desktop_app(argv: list[str] | None = None) -> int:
     app.setQuitOnLastWindowClosed(False)
 
     # One window per user: a second launch just brings the running one forward.
-    server_name = f"clipz-gui-{os.getuid()}"
+    server_name = f"clipz-gui-{re.sub(r'[^A-Za-z0-9_.-]', '_', getpass.getuser())}"
     if _ask_running_instance_to_show(QtNetwork, server_name):
         return 0
     server = QtNetwork.QLocalServer()
@@ -107,6 +110,8 @@ def _build_app_icon(QtGui):  # type: ignore[no-untyped-def]
         Path("/usr/share/icons/hicolor/scalable/apps/clipz.svg"),
         Path.home() / ".local/share/icons/hicolor/scalable/apps/clipz.svg",
         Path(__file__).resolve().parent.parent / "share" / "clipz.svg",
+        sysinfo.resource_dir() / "share" / "clipz.svg",
+        sysinfo.install_dir() / "share" / "clipz.svg",
     ):
         if candidate.is_file():
             icon = QtGui.QIcon(str(candidate))

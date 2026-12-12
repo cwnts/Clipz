@@ -1,11 +1,17 @@
-"""Optional 'launch Clipz when I log in' support via an XDG autostart entry."""
+"""Optional 'launch Clipz when I log in' support: an XDG autostart entry (Linux) or a Run registry value (Windows)."""
 
 from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
+
+from . import sysinfo
+
+_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_RUN_VALUE = "Clipz"
 
 _NEEDS_QUOTING = set(" \t\n\"'\\><~|&;$*?#()`")
 
@@ -26,6 +32,8 @@ def _exec_quote(arg: str) -> str:
 
 def launch_command() -> list[str]:
     """Command that starts *this* installation of the app minimized to the tray."""
+    if sysinfo.is_frozen():
+        return [sys.executable, "--background"]
     root = Path(__file__).resolve().parent.parent
     source_launcher = root / "bin" / "clipz-app"
     if source_launcher.is_file():
@@ -36,11 +44,36 @@ def launch_command() -> list[str]:
     return [sys.executable, "-m", "clipz", "app", "--background"]
 
 
+def _windows_command() -> str:
+    return subprocess.list2cmdline(launch_command())
+
+
 def is_enabled() -> bool:
+    if sysinfo.IS_WINDOWS:
+        import winreg
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as key:
+                winreg.QueryValueEx(key, _RUN_VALUE)
+            return True
+        except OSError:
+            return False
     return autostart_path().is_file()
 
 
 def set_enabled(enabled: bool) -> None:
+    if sysinfo.IS_WINDOWS:
+        import winreg
+
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as key:
+            if enabled:
+                winreg.SetValueEx(key, _RUN_VALUE, 0, winreg.REG_SZ, _windows_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, _RUN_VALUE)
+                except OSError:
+                    pass
+        return
     path = autostart_path()
     if not enabled:
         path.unlink(missing_ok=True)

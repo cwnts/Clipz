@@ -1,4 +1,4 @@
-"""System-wide hotkeys: KDE's KGlobalAccel (direct), with the XDG GlobalShortcuts portal elsewhere.
+"""System-wide hotkeys: Windows RegisterHotKey, KDE's KGlobalAccel (direct), or the XDG GlobalShortcuts portal.
 
 Qt shortcuts only fire while a Clipz window has focus. Games have focus while you play, so the
 hotkeys must be registered with the desktop itself. On KDE Plasma the portal registers actions
@@ -15,7 +15,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from PyQt6 import QtCore, QtDBus, QtGui
+from PyQt6 import QtCore, QtGui
+
+from . import sysinfo
+
+try:  # QtDBus does not exist in the Windows PyQt6 wheels
+    from PyQt6 import QtDBus
+except ImportError:  # pragma: no cover - depends on the platform
+    QtDBus = None  # type: ignore[assignment]
 
 HOTKEY_LABELS: dict[str, str] = {
     "save_clip": "Save replay",
@@ -151,6 +158,8 @@ class KGlobalAccelBackend(QtCore.QObject):
 
     @staticmethod
     def available() -> bool:
+        if QtDBus is None:
+            return False
         bus = QtDBus.QDBusConnection.sessionBus()
         return bool(bus.isConnected() and bus.interface().isServiceRegistered(_KDE_SERVICE).value())
 
@@ -267,6 +276,147 @@ class KGlobalAccelBackend(QtCore.QObject):
                     self._call("setInactive", self._action_id(action, HOTKEY_LABELS.get(action, action)))
         except HotkeyError:
             pass
+
+
+# --------------------------------------------------------------------------------------------------
+# Windows: RegisterHotKey on a dedicated message-loop thread
+# --------------------------------------------------------------------------------------------------
+
+_MOD_ALT, _MOD_CONTROL, _MOD_SHIFT, _MOD_WIN, _MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x8, 0x4000
+_WM_HOTKEY, _WM_QUIT, _WM_USER, _PM_NOREMOVE = 0x0312, 0x0012, 0x0400, 0x0000
+_ERROR_HOTKEY_ALREADY_REGISTERED = 1409
+
+
+def _windows_vk_table() -> dict[int, int]:
+    """Qt key code -> Windows virtual-key code for keys that do not map one-to-one."""
+    k = QtCore.Qt.Key
+    table: dict[int, int] = {
+        k.Key_Backspace.value: 0x08, k.Key_Tab.value: 0x09, k.Key_Return.value: 0x0D, k.Key_Enter.value: 0x0D,
+        k.Key_Escape.value: 0x1B, k.Key_Space.value: 0x20, k.Key_PageUp.value: 0x21, k.Key_PageDown.value: 0x22,
+        k.Key_End.value: 0x23, k.Key_Home.value: 0x24, k.Key_Left.value: 0x25, k.Key_Up.value: 0x26,
+        k.Key_Right.value: 0x27, k.Key_Down.value: 0x28, k.Key_Print.value: 0x2C, k.Key_Insert.value: 0x2D,
+        k.Key_Delete.value: 0x2E, k.Key_Pause.value: 0x13, k.Key_ScrollLock.value: 0x91,
+        k.Key_Semicolon.value: 0xBA, k.Key_Equal.value: 0xBB, k.Key_Comma.value: 0xBC, k.Key_Minus.value: 0xBD,
+        k.Key_Period.value: 0xBE, k.Key_Slash.value: 0xBF, k.Key_QuoteLeft.value: 0xC0, k.Key_BracketLeft.value: 0xDB,
+        k.Key_Backslash.value: 0xDC, k.Key_BracketRight.value: 0xDD, k.Key_Apostrophe.value: 0xDE,
+    }
+    for number in range(24):
+        table[k.Key_F1.value + number] = 0x70 + number
+    return table
+
+
+def windows_hotkey(sequence: str) -> tuple[int, int] | None:
+    """(modifier flags, virtual-key code) for a Qt key sequence, or None if it cannot be a Windows hotkey."""
+    combo = _single_combination(sequence)
+    if combo is None:
+        return None
+    key = combo.key().value
+    if QtCore.Qt.Key.Key_A.value <= key <= QtCore.Qt.Key.Key_Z.value or QtCore.Qt.Key.Key_0.value <= key <= QtCore.Qt.Key.Key_9.value:
+        vk = key  # letters and digits share their ASCII value with the virtual-key code
+    else:
+        vk = _windows_vk_table().get(key, 0)
+    if not vk:
+        return None
+    mods = combo.keyboardModifiers()
+    flags = 0
+    if mods & QtCore.Qt.KeyboardModifier.AltModifier:
+        flags |= _MOD_ALT
+    if mods & QtCore.Qt.KeyboardModifier.ControlModifier:
+        flags |= _MOD_CONTROL
+    if mods & QtCore.Qt.KeyboardModifier.ShiftModifier:
+        flags |= _MOD_SHIFT
+    if mods & QtCore.Qt.KeyboardModifier.MetaModifier:
+        flags |= _MOD_WIN
+    return flags, vk
+
+
+class WindowsHotkeyBackend(QtCore.QObject):
+    """Registers system-wide hotkeys with Windows. Keys another program already owns are reported as conflicts."""
+
+    activated = QtCore.pyqtSignal(str)
+
+    def __init__(self, parent: QtCore.QObject | None = None) -> None:
+        super().__init__(parent)
+        self._thread: threading.Thread | None = None
+        self._thread_id = 0
+
+    @staticmethod
+    def available() -> bool:
+        return sysinfo.IS_WINDOWS
+
+    def apply(self, actions: dict[str, tuple[str, str]]) -> dict[str, HotkeyState]:
+        self.release()
+        results: dict[str, HotkeyState] = {}
+        wanted: dict[str, tuple[int, int, str]] = {}
+        for action, (_label, sequence) in actions.items():
+            if not sequence:
+                results[action] = HotkeyState("off")
+                continue
+            parsed = windows_hotkey(sequence)
+            if parsed is None:
+                results[action] = HotkeyState("error", f"{sequence} can't be used as a Windows hotkey")
+                continue
+            wanted[action] = (parsed[0], parsed[1], sequence)
+        if not wanted:
+            return results
+        ready = threading.Event()
+        self._thread = threading.Thread(
+            target=self._message_loop, args=(wanted, results, ready), daemon=True, name="clipz-hotkeys"
+        )
+        self._thread.start()
+        if not ready.wait(5.0):
+            for action in wanted:
+                results.setdefault(action, HotkeyState("error", "Windows did not respond to the hotkey registration"))
+        return results
+
+    def release(self, *, remove: bool = False) -> None:
+        thread, thread_id = self._thread, self._thread_id
+        self._thread = None
+        if thread is None or not thread.is_alive():
+            return
+        import ctypes
+
+        ctypes.WinDLL("user32", use_last_error=True).PostThreadMessageW(thread_id, _WM_QUIT, 0, 0)  # type: ignore[attr-defined]
+        thread.join(3.0)
+
+    def _message_loop(
+        self,
+        wanted: dict[str, tuple[int, int, str]],
+        results: dict[str, HotkeyState],
+        ready: threading.Event,
+    ) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)  # type: ignore[attr-defined]
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+        user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+        user32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT]
+        self._thread_id = int(kernel32.GetCurrentThreadId())
+        message = wintypes.MSG()
+        user32.PeekMessageW(ctypes.byref(message), None, _WM_USER, _WM_USER, _PM_NOREMOVE)  # creates this thread's queue
+        registered: dict[int, str] = {}
+        try:
+            for index, (action, (flags, vk, sequence)) in enumerate(wanted.items(), start=1):
+                if user32.RegisterHotKey(None, index, flags | _MOD_NOREPEAT, vk):
+                    registered[index] = action
+                    results[action] = HotkeyState("active", f"{sequence} is registered with Windows")
+                elif ctypes.get_last_error() == _ERROR_HOTKEY_ALREADY_REGISTERED:
+                    results[action] = HotkeyState("conflict", f"{sequence} is already used by another program")
+                else:
+                    results[action] = HotkeyState("error", f"Windows refused {sequence}")
+            ready.set()
+            while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
+                if message.message == _WM_HOTKEY:
+                    action = registered.get(int(message.wParam))
+                    if action:
+                        self.activated.emit(action)
+        finally:
+            ready.set()
+            for hotkey_id in registered:
+                user32.UnregisterHotKey(None, hotkey_id)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -520,6 +670,7 @@ class GlobalHotkeys(QtCore.QObject):
         super().__init__(parent)
         self._component = component
         self._kde: KGlobalAccelBackend | None = None
+        self._windows: WindowsHotkeyBackend | None = None
         self._portal: GlobalShortcutsPortal | None = None
         self.backend = ""
         self.enabled = False
@@ -563,10 +714,13 @@ class GlobalHotkeys(QtCore.QObject):
             self.changed.emit()
             return
 
-        if KGlobalAccelBackend.available():
+        if WindowsHotkeyBackend.available():
+            self.backend = "Windows"
+            self._apply_windows(bindable)
+        elif KGlobalAccelBackend.available():
             self.backend = "KDE Plasma"
             self._apply_kde(bindable)
-        elif self._expects_kde() and self._kde_retries < 5:
+        elif self._expects_kde() and self._kde_retries < 5:  # noqa: E501
             # Started at login before KDE's shortcut service was up; try again shortly.
             self._kde_retries += 1
             self.backend = "KDE Plasma"
@@ -587,6 +741,8 @@ class GlobalHotkeys(QtCore.QObject):
             self._portal.shutdown()
 
     def _release(self, *, remove: bool) -> None:
+        if self._windows is not None:
+            self._windows.release()
         if self._kde is not None:
             self._kde.release(remove=remove)
         elif remove and KGlobalAccelBackend.available():
@@ -594,6 +750,16 @@ class GlobalHotkeys(QtCore.QObject):
             KGlobalAccelBackend(self._component, "Clipz", self).release(remove=True)
         if self._portal is not None and remove:
             self._portal.close_session()
+
+    def _apply_windows(self, bindable: dict[str, str]) -> None:
+        if self._windows is None:
+            self._windows = WindowsHotkeyBackend(self)
+            self._windows.activated.connect(self.activated)
+        request = {action: (label, bindable.get(action, "")) for action, label in HOTKEY_LABELS.items()}
+        for action, state in self._windows.apply(request).items():
+            if state.status == "off" and self.states.get(action, HotkeyState("off")).status in {"inapp", "off"}:
+                continue
+            self.states[action] = state
 
     def _apply_kde(self, bindable: dict[str, str]) -> None:
         if self._kde is None:
