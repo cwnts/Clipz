@@ -188,6 +188,7 @@ class TestClipz(unittest.TestCase):
 
         home = self.root / "migrated-home"
         os.environ["HOME"] = str(home)
+        os.environ["USERPROFILE"] = str(home)  # Windows reads this for the home folder
         old_clips = home / "Videos" / "CachyClip"
         old_clips.mkdir(parents=True)
         (old_clips / "saved.mp4").write_bytes(b"existing clip")
@@ -215,6 +216,8 @@ class TestClipz(unittest.TestCase):
         (pid_dir / "comm").write_text("cs2\n", encoding="utf-8")
         (pid_dir / "environ").write_bytes(b"HOME=/home/user\x00SteamAppId=730\x00DISPLAY=:0\x00")
 
+        if sysinfo.IS_WINDOWS:
+            return  # the fake /proc below is Linux-only; Windows matches executables by path (tested separately)
         ctx = detect_running_steam_game(proc_root=fake_proc, steam_dirs=[steamapps])
         self.assertIsNotNone(ctx)
         assert ctx is not None
@@ -655,8 +658,9 @@ class TestClipz(unittest.TestCase):
         cfg_file = self.root / "legacy.toml"
         cfg_file.write_text('[general]\nstaging_dir = "~/.cache/cachyclip/staging"\n', encoding="utf-8")
         cfg = load_config(cfg_file)
-        self.assertEqual(cfg["general"]["staging_dir"], "~/.cache/clipz/staging")
-        self.assertIn("~/.cache/clipz/staging", cfg_file.read_text(encoding="utf-8"))
+        expected = DEFAULT_CONFIG["general"]["staging_dir"]  # platform-specific default
+        self.assertEqual(cfg["general"]["staging_dir"], expected)
+        self.assertIn(expected, cfg_file.read_text(encoding="utf-8"))
         self.assertTrue(cfg["general"]["autostart_replay"])
 
     def test_hotkey_safety_rules(self) -> None:
