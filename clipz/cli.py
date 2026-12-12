@@ -46,6 +46,13 @@ def _start_control_server(replay: Any, cfg: dict[str, Any]) -> Any:
     if not isinstance(replay, FFmpegReplayBuffer):
         return None
 
+    workers: list[threading.Thread] = []
+
+    def _spawn_finish(path: Path, clip_type: str, keep_seconds: float | None) -> None:
+        worker = threading.Thread(target=_finish, args=(path, clip_type, keep_seconds), name="clipz-save")
+        workers.append(worker)
+        worker.start()
+
     def _finish(path: Path, clip_type: str, keep_seconds: float | None) -> None:
         try:
             if keep_seconds:
@@ -61,16 +68,17 @@ def _start_control_server(replay: Any, cfg: dict[str, Any]) -> Any:
         if command == "save":
             seconds = request.get("seconds")
             path = replay.save(float(seconds) if seconds else None)
-            threading.Thread(target=_finish, args=(path, "replay", seconds), daemon=True, name="clipz-save").start()
+            _spawn_finish(path, "replay", seconds)
             return {"ok": True, "file": path.name}
         if command == "record_toggle":
             finished = replay.toggle_recording()
             if finished is not None:
-                threading.Thread(target=_finish, args=(finished, "regular", None), daemon=True, name="clipz-save").start()
+                _spawn_finish(finished, "regular", None)
             return {"ok": True, "recording": replay.is_recording()}
         return {"ok": False, "error": f"unknown command {command!r}"}
 
     server = ControlServer(_handle)
+    server.workers = workers  # type: ignore[attr-defined]
     server.start()
     return server
 
@@ -225,6 +233,8 @@ def _cmd_daemon(cfg: dict[str, Any], with_ui: bool) -> int:
     finally:
         if control is not None:
             control.stop()
+            for worker in list(getattr(control, "workers", [])):
+                worker.join(timeout=30)  # never cut a clip off while it is being named and indexed
         autoclip.stop()
         replay.stop()
         if ui_server:

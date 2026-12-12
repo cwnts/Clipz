@@ -107,7 +107,8 @@ def _make_sample_mp4(dest: Path, duration: float = 4.0, keyint: int = 0) -> Path
 
 class TestClipz(unittest.TestCase):
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="clipz_test_")
+        # Windows can hold a just-exited child's log file for a moment; don't fail the test over temp cleanup.
+        self._tmp = tempfile.TemporaryDirectory(prefix="clipz_test_", ignore_cleanup_errors=True)
         self.root = Path(self._tmp.name)
         self._old_env = dict(os.environ)
         os.environ["XDG_CONFIG_HOME"] = str(self.root / "config")
