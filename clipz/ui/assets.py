@@ -8,7 +8,7 @@ from PyQt6 import QtCore, QtGui
 
 from ..config import cache_dir
 
-_ARROW_COLOR = "#a3a3b0"
+_ARROW_COLOR = "#ffffff"
 
 
 def _draw_chevron(size: int, up: bool, color: str) -> QtGui.QImage:
@@ -37,7 +37,7 @@ def _draw_check(size: int) -> QtGui.QImage:
     image.fill(QtCore.Qt.GlobalColor.transparent)
     painter = QtGui.QPainter(image)
     painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-    pen = QtGui.QPen(QtGui.QColor("#ffffff"), size * 0.14)
+    pen = QtGui.QPen(QtGui.QColor("#141414"), size * 0.14)
     pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
     pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
     painter.setPen(pen)

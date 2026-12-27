@@ -1,20 +1,20 @@
 [Desktop Entry]
 Type=Application
 Name=Clipz
-GenericName=Local Game Clipper
-Comment=Lightweight local-only game clipping app for CachyOS (zero social)
+GenericName=Game clip recorder
+Comment=Save and replay your best gaming moments, all on this computer
 Exec=@BIN_DIR@/clipz-app
 Icon=clipz
 Terminal=false
-Categories=AudioVideo;Video;Recorder;Qt;KDE;
-Keywords=clip;replay;gaming;recorder;cachyos;medal;
+Categories=AudioVideo;Video;Recorder;Qt;
+Keywords=clip;clips;replay;gaming;games;recorder;highlights;screenshot;overlay;
 StartupWMClass=clipz
 Actions=SaveReplay;Screenshot;
 
 [Desktop Action SaveReplay]
-Name=Save Replay
+Name=Save clip
 Exec=@BIN_DIR@/clipz save
 
 [Desktop Action Screenshot]
-Name=Take Screenshot
+Name=Take screenshot
 Exec=@BIN_DIR@/clipz screenshot

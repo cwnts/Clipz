@@ -1,19 +1,22 @@
-"""Ultra-lightweight 127.0.0.1 local Web UI & REST API for Clipz (zero external assets, zero social)."""
+"""The clip library as a web page plus its small REST API, served on 127.0.0.1 only. Loads nothing from the internet."""
 
 from __future__ import annotations
 
 import json
 import mimetypes
 import os
+import socketserver
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from . import catalog
 from .config import load_config, save_config
 from .db import ClipDatabase
 from .namer import sanitize_segment
 from .recorder import read_recorder_pid, take_screenshot, trigger_save_clip
+from .theme import CLIPZ_ICON_SVG, PALETTE
 from .tools import (
     compress_for_target_size,
     enforce_storage_quota,
@@ -24,196 +27,285 @@ from .tools import (
     trim_clip,
 )
 
-UI_HTML = """<!doctype html>
+_FONT_DIR = Path(__file__).resolve().parent / "ui" / "fonts"
+
+_PAGE = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Clipz — Local Clip Library</title>
+<title>Clipz</title>
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
 <style>
+  @font-face { font-family: "Clipz Sans"; font-weight: 400; src: url("/fonts/ClipzSans-Regular.ttf"); font-display: swap; }
+  @font-face { font-family: "Clipz Sans"; font-weight: 500; src: url("/fonts/ClipzSans-Medium.ttf"); font-display: swap; }
+  @font-face { font-family: "Clipz Sans"; font-weight: 700; src: url("/fonts/ClipzSans-Bold.ttf"); font-display: swap; }
+  @font-face { font-family: "Clipz Title"; font-weight: 900; src: url("/fonts/ClipzTitle-Heavy.ttf"); font-display: swap; }
   :root {
     color-scheme: dark;
-    --bg: #09090c; --panel: #111116; --panel-2: #18181f; --border: #292932;
-    --text: #f4f4f5; --muted: #a1a1aa; --accent: #c62832; --accent-2: #fb7185;
-    --danger: #dc2626; --warn: #fda4af; --radius: 12px;
+    /* palette */
+    --shade: color-mix(in srgb, var(--bg-stage) 72%, transparent);
+    --light-hover: color-mix(in srgb, var(--text-primary) 86%, var(--bg-base));
+    --panel: 12px; --round: 9px;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif; background: radial-gradient(ellipse at 70% -30%, #241216 0, transparent 48%), var(--bg); color: var(--text); display: flex; min-height: 100vh; }
-  aside { width: 264px; flex: 0 0 264px; background: rgba(17,17,22,.94); border-right: 1px solid var(--border); padding: 22px 18px; display: flex; flex-direction: column; gap: 16px; }
-  .brand { font-size: 1.25rem; font-weight: 750; letter-spacing: -0.035em; display: flex; align-items: center; justify-content: space-between; }
-  .pill { font-size: 0.7rem; padding: 4px 9px; border-radius: 999px; background: var(--panel-2); color: var(--muted); border: 1px solid var(--border); }
-  .pill.live { color: #86efac; border-color: #28523a; background: #142019; }
-  .btn { background: linear-gradient(180deg, #1d1d24, #17171d); color: var(--text); border: 1px solid #34343d; padding: 9px 13px; border-radius: 9px; cursor: pointer; font-size: 0.84rem; font-weight: 650; transition: border-color .16s, background .16s, transform .16s; }
-  .btn:hover { border-color: #8d343b; background: #21171b; }
-  .btn:active { transform: translateY(1px); }
-  .btn.primary { background: linear-gradient(135deg, #d0343e, #a91e28); color: #ffffff; border-color: #d34a52; box-shadow: 0 5px 16px #a91e2828; }
-  .btn.danger { color: #fecaca; border-color: #7f1d1d; }
-  .btn.danger:hover { background: var(--danger); color: #fff; }
-  .nav-list { display: flex; flex-direction: column; gap: 5px; overflow-y: auto; max-height: 45vh; }
-  .nav-item { text-align: left; background: transparent; border: 1px solid transparent; color: var(--muted); padding: 9px 11px; border-radius: 9px; cursor: pointer; display: flex; justify-content: space-between; font-size: 0.86rem; }
-  .nav-item.active, .nav-item:hover { background: #1c1c23; border-color: #2b2b34; color: var(--text); }
-  main { flex: 1; min-width: 0; padding: 30px clamp(20px, 4vw, 56px); overflow-y: auto; }
-  .page-heading { margin: 4px 0 22px; }
-  .page-heading h1 { margin: 0 0 5px; font-size: clamp(1.55rem, 2.4vw, 2rem); letter-spacing: -0.045em; }
-  .page-heading p { margin: 0; color: var(--muted); font-size: .9rem; }
-  .topbar { display: flex; gap: 10px; align-items: center; margin-bottom: 20px; flex-wrap: wrap; }
-  input[type=text], input[type=number], select { background: #101015; color: var(--text); border: 1px solid var(--border); border-radius: 9px; padding: 9px 12px; font-size: 0.88rem; }
-  input:focus, select:focus { outline: none; border-color: #a54149; box-shadow: 0 0 0 3px #c6283218; }
-  .search { flex: 1; min-width: 220px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 17px; }
-  .card { background: linear-gradient(155deg, #141419, #101014); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; display: flex; flex-direction: column; cursor: pointer; transition: transform .16s, border-color .16s, box-shadow .16s; }
-  .card:hover { transform: translateY(-3px); border-color: #78343a; box-shadow: 0 12px 30px #0005; }
-  .thumb { width: 100%; aspect-ratio: 16/9; background: #090b0e; object-fit: cover; display: block; }
-  .card-body { padding: 13px 14px 14px; display: flex; flex-direction: column; gap: 8px; }
-  .card-title { font-size: 0.89rem; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .meta { font-size: 0.78rem; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; }
-  .badges { display: flex; gap: 6px; flex-wrap: wrap; }
-  .badge { font-size: 0.7rem; padding: 3px 8px; border-radius: 6px; background: #202027; color: #d4d4d8; }
-  .badge.auto { color: var(--warn); }
-  .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,0.78); backdrop-filter: blur(7px); display: none; align-items: center; justify-content: center; padding: 18px; z-index: 20; }
+  body, button, input { font-family: "Clipz Sans", "Noto Sans", "Segoe UI", "Helvetica Neue", Arial, sans-serif; font-size: 15px; }
+  body { margin: 0; display: flex; min-height: 100vh; background: var(--bg-chrome); color: var(--text-primary); line-height: 1.4; }
+  :focus-visible { outline: 2px solid var(--text-primary); outline-offset: 2px; }
+  svg.star { width: 17px; height: 17px; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linejoin: round; }
+  .on svg.star, .kept svg.star, .starred svg.star { fill: currentColor; }
+
+  aside { width: 236px; flex: 0 0 236px; height: 100vh; position: sticky; top: 0; padding: 20px 12px 16px; display: flex; flex-direction: column; gap: 18px; }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 0 8px; }
+  .brand svg { width: 34px; height: 34px; }
+  .wordmark { font-family: "Clipz Title", "Clipz Sans", sans-serif; font-weight: 900; font-size: 27px; line-height: 1; }
+  .status { padding: 0 8px; font-size: 14px; color: var(--text-muted); }
+  .status::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--border-strong); }
+  .status.live { color: var(--text-secondary); }
+  .status.live::before { background: var(--success); }
+  .stack { display: flex; flex-direction: column; gap: 8px; }
+
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 9px 15px; border: 0; border-radius: var(--round); background: var(--control); color: var(--text-primary); font-weight: 500; cursor: pointer; transition: background .15s; }
+  .btn:hover { background: var(--control-hover); }
+  .btn.primary, .btn.on { background: var(--text-primary); color: var(--bg-base); }
+  .btn.primary { font-weight: 700; }
+  .btn.primary:hover, .btn.on:hover { background: var(--light-hover); }
+  .btn.quiet { padding: 6px 10px; background: transparent; color: var(--text-secondary); }
+  .btn.quiet:hover { background: var(--bg-hover); color: var(--text-primary); }
+  .btn.danger { background: transparent; color: var(--accent-text); }
+  .btn.danger:hover { background: var(--accent-soft); }
+
+  .nav-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+  .nav-item { display: flex; justify-content: space-between; gap: 12px; padding: 9px 12px; border: 0; border-radius: var(--round); background: transparent; color: var(--text-secondary); font-weight: 500; text-align: left; cursor: pointer; }
+  .nav-item:focus-visible { outline-offset: -2px; }
+  .nav-item span:last-child { color: var(--text-muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+  .nav-item:hover { background: var(--bg-surface); color: var(--text-primary); }
+  .nav-item.active { background: var(--bg-elevated); color: var(--text-primary); }
+  .storage { padding: 0 8px; font-size: 13px; color: var(--text-secondary); }
+  .meter { height: 4px; margin: 8px 0 10px; border-radius: 2px; background: var(--border); overflow: hidden; }
+  .meter i { display: block; height: 100%; width: 0; border-radius: 2px; background: var(--text-primary); }
+  .meter i.full { background: var(--warning); }
+
+  main { flex: 1; min-width: 0; padding: 22px clamp(18px, 2.6vw, 40px) 48px; border-top-left-radius: 14px; background: var(--bg-base); }
+  .toolbar { display: flex; gap: 10px; align-items: center; margin-bottom: 22px; flex-wrap: wrap; }
+  h1 { flex: 1 1 auto; margin: 0; font-size: 26px; line-height: 1.2; }
+  input[type=text], input[type=number] { padding: 9px 12px; border: 1px solid var(--border-strong); border-radius: var(--round); background: var(--bg-surface); color: var(--text-primary); }
+  input::placeholder { color: var(--text-muted); }
+  input:focus { outline: 2px solid var(--text-primary); outline-offset: -1px; }
+  .search { flex: 0 1 340px; min-width: 200px; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 26px 18px; }
+  .empty { max-width: 46ch; color: var(--text-secondary); }
+  .card { display: block; width: 100%; padding: 0; border: 0; border-radius: var(--panel); background: transparent; color: inherit; text-align: left; cursor: pointer; }
+  .thumb { position: relative; display: block; aspect-ratio: 16/9; border-radius: var(--panel); overflow: hidden; background: var(--bg-elevated); transition: box-shadow .15s ease; }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform .25s ease; }
+  .card:hover .thumb { box-shadow: 0 0 0 2px var(--border-strong), 0 10px 26px var(--shade); }
+  .card:hover .thumb img { transform: scale(1.04); }
+  .badge { position: absolute; bottom: 8px; padding: 1px 7px; border-radius: 6px; background: var(--shade); font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; }
+  .badge.length { right: 8px; }
+  .badge.edit { left: 8px; }
+  .kept { position: absolute; top: 8px; right: 8px; display: flex; padding: 5px; border-radius: 50%; background: var(--shade); }
+  .card-title { display: block; margin: 10px 2px 0; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card-line { display: flex; gap: 10px; margin: 1px 2px 0; font-size: 14px; color: var(--text-secondary); white-space: nowrap; }
+  .card-line span:first-child { overflow: hidden; text-overflow: ellipsis; }
+  .card-line span + span { flex: 0 0 auto; color: var(--text-muted); }
+
+  .modal-bg { position: fixed; inset: 0; display: none; align-items: flex-start; justify-content: center; padding: 32px 18px; overflow-y: auto; background: var(--shade); z-index: 20; }
   .modal-bg.open { display: flex; }
-  .modal { background: #121217; border: 1px solid #34343d; border-radius: 16px; width: min(980px, 100%); max-height: 92vh; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 15px; box-shadow: 0 28px 90px #0009; }
-  video { width: 100%; max-height: 52vh; background: #000; border-radius: 10px; }
-  .tool-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
-  .tool-box { background: #18181f; border: 1px solid #2e2e37; border-radius: 11px; padding: 13px; display: flex; flex-direction: column; gap: 9px; }
-  .tool-box h4 { margin: 0; font-size: 0.86rem; color: #fda4af; }
+  .modal { width: min(960px, 100%); border-radius: var(--panel); overflow: hidden; background: var(--bg-surface); box-shadow: 0 24px 70px var(--shade); }
+  .modal.small { width: min(480px, 100%); }
+  .modal-body { padding: 20px 24px 26px; display: flex; flex-direction: column; gap: 22px; }
+  .modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+  .modal-head h2 { margin: 0; font-size: 22px; line-height: 1.25; overflow-wrap: anywhere; }
+  .modal-head p { display: flex; flex-wrap: wrap; gap: 0 14px; margin: 3px 0 0; color: var(--text-secondary); }
+  video { display: block; width: 100%; aspect-ratio: 16/9; max-height: 60vh; background: var(--bg-stage); }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .toast { position: fixed; bottom: 20px; right: 20px; background: #1b1b22; border: 1px solid #71333a; color: var(--text); padding: 11px 15px; border-radius: 11px; display: none; z-index: 50; font-size: 0.86rem; box-shadow: 0 12px 35px #0008; }
-  .storage-box { margin-top: auto; padding-top: 14px; border-top: 1px solid var(--border); font-size: 0.79rem; color: var(--muted); display: flex; flex-direction: column; gap: 8px; }
+  .tools { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 24px 32px; }
+  .tools h3 { margin: 0 0 10px; font-size: 16px; }
+  .tools .row + .row { margin-top: 8px; }
+  .tools input[type=number] { width: 88px; }
+  .field { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+  .field input[type=text], .field input[type=number] { width: 130px; }
+  .check { display: flex; align-items: center; gap: 10px; }
+  .check input { width: 18px; height: 18px; accent-color: var(--text-primary); }
+  .toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); display: none; max-width: calc(100vw - 32px); padding: 11px 17px; border: 1px solid var(--border-strong); border-radius: 11px; background: var(--bg-elevated); font-weight: 500; box-shadow: 0 10px 30px var(--shade); z-index: 50; }
+
   @media (max-width: 760px) {
     body { display: block; }
-    aside { width: 100%; padding: 12px 14px; border-right: 0; border-bottom: 1px solid var(--border); }
-    .nav-list { flex-direction: row; max-height: none; overflow-x: auto; }
-    .nav-item { flex: 0 0 auto; gap: 14px; }
-    .storage-box { display: none; }
-    main { padding: 22px 14px; }
-    .grid { grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); }
+    aside { width: auto; height: auto; position: static; padding: 14px 14px 12px; gap: 12px; }
+    .status { position: absolute; top: 21px; right: 8px; }
+    .stack { flex-direction: row; }
+    .stack .btn { flex: 1; }
+    .nav-list { flex-direction: row; overflow-x: auto; }
+    .nav-item { flex: 0 0 auto; }
+    main { padding: 18px 14px 40px; border-radius: 14px 14px 0 0; }
+    h1 { flex-basis: 100%; }
+    .search { flex: 1 1 200px; }
+    .grid { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 18px 12px; }
+    .modal-bg { padding: 0; }
+    .modal { border-radius: 0; }
+    .modal-body { padding: 18px 16px 28px; }
   }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
 <body>
+<svg width="0" height="0" style="position: absolute" aria-hidden="true">
+  <symbol id="star" viewBox="0 0 24 24"><path d="M12 3l2.7 5.8 6.3.7-4.7 4.3 1.3 6.2L12 16.8 6.4 20l1.3-6.2L3 9.5l6.3-.7z"/></symbol>
+</svg>
 <aside>
-  <div class="brand">
-    <span>Clipz</span>
-    <span id="daemonStatus" class="pill">Offline</span>
+  <div class="brand"><!-- icon --><span class="wordmark">Clipz</span></div>
+  <div id="daemonStatus" class="status">Replay off</div>
+  <div class="stack">
+    <button class="btn primary" onclick="saveNow()">Save clip</button>
+    <button class="btn" onclick="takeShot()">Take screenshot</button>
   </div>
-  <div class="row">
-    <button class="btn primary" style="flex:1" onclick="saveNow()">Save Clip</button>
-    <button class="btn" onclick="takeShot()" title="Take Screenshot">Shot</button>
-  </div>
-  <div class="nav-list" id="navGames"></div>
-  <div class="storage-box">
-    <div id="storageText">Storage: --</div>
-    <button class="btn" onclick="runCleanup()">Run Quota Cleanup</button>
-    <button class="btn" onclick="openSettings()">Settings</button>
+  <nav class="nav-list" id="navGames" aria-label="Games"></nav>
+  <div class="storage">
+    <span id="storageText">Storage</span>
+    <div class="meter"><i id="storageBar"></i></div>
+    <div class="row">
+      <button class="btn quiet" onclick="runCleanup()">Clean up</button>
+      <button class="btn quiet" onclick="openSettings()">Settings</button>
+    </div>
   </div>
 </aside>
 
 <main>
-  <header class="page-heading">
-    <h1>Your clips</h1>
-    <p>Every highlight, organized and ready to replay.</p>
-  </header>
-  <div class="topbar">
-    <input id="searchBox" class="search" type="text" placeholder="Search clips, games, auto-clip triggers, tags..." oninput="loadClips()">
-    <button id="favBtn" class="btn" onclick="toggleFavFilter()">Favorites Only</button>
+  <div class="toolbar">
+    <h1 id="heading">All clips</h1>
+    <input id="searchBox" class="search" type="text" placeholder="Search clips, games and tags" aria-label="Search clips" oninput="loadClips()">
+    <button id="favBtn" class="btn" aria-pressed="false" onclick="toggleFavFilter()"><svg class="star" aria-hidden="true"><use href="#star"/></svg>Favorites</button>
     <button class="btn" onclick="refreshAll()">Refresh</button>
   </div>
   <div id="clipGrid" class="grid"></div>
 </main>
 
 <div id="playerModal" class="modal-bg" onclick="if(event.target===this) closeModal()">
-  <div class="modal">
-    <div class="row" style="justify-content:space-between">
-      <strong id="mTitle">Clip</strong>
-      <div class="row">
-        <button id="mFavBtn" class="btn" onclick="toggleClipFav()">★ Favorite</button>
-        <button class="btn danger" onclick="deleteCurrent()">Delete</button>
-        <button class="btn" onclick="closeModal()">Close</button>
-      </div>
-    </div>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="mTitle">
     <video id="mVideo" controls preload="metadata"></video>
-    <div class="tool-grid">
-      <div class="tool-box">
-        <h4>Trim Clip</h4>
-        <div class="row">
-          <input id="trimStart" type="number" step="0.1" min="0" value="0" style="width:90px" placeholder="Start s">
-          <input id="trimEnd" type="number" step="0.1" min="0.5" value="10" style="width:90px" placeholder="End s">
+    <div class="modal-body">
+      <div class="modal-head">
+        <div>
+          <h2 id="mTitle">Clip</h2>
+          <p id="mLine"></p>
         </div>
         <div class="row">
-          <button class="btn" onclick="setTrimFromVideo('start')">Set Start</button>
-          <button class="btn" onclick="setTrimFromVideo('end')">Set End</button>
-          <button class="btn primary" onclick="doTrim(false)">Fast Trim</button>
-        </div>
-      </div>
-      <div class="tool-box">
-        <h4>Discord / Size Compress</h4>
-        <div class="row">
-          <button class="btn" onclick="doCompress(10)">10 MB</button>
-          <button class="btn" onclick="doCompress(25)">25 MB</button>
-          <button class="btn" onclick="doCompress(50)">50 MB</button>
-        </div>
-        <div class="row">
-          <button class="btn" onclick="doGif()">Export 5s GIF</button>
+          <button id="mFavBtn" class="btn" onclick="toggleClipFav()"><svg class="star" aria-hidden="true"><use href="#star"/></svg><span id="mFavText">Add to favorites</span></button>
+          <button class="btn danger" onclick="deleteCurrent()">Delete</button>
+          <button id="mClose" class="btn" onclick="closeModal()">Close</button>
         </div>
       </div>
-      <div class="tool-box">
-        <h4>Audio Tracks</h4>
-        <div class="row">
-          <button class="btn" onclick="doAudio('mute-mic')">Mute Mic</button>
-          <button class="btn" onclick="doAudio('mix')">Mix All</button>
-          <button class="btn" onclick="doAudio('mute-all')">Mute All</button>
-          <button class="btn" onclick="doAudio('extract-mp3')">MP3</button>
-        </div>
-      </div>
-      <div class="tool-box">
-        <h4>Rename / Tags</h4>
-        <input id="mTags" type="text" placeholder="tags (comma separated)">
-        <button class="btn" onclick="saveClipMeta()">Save Metadata</button>
+      <div class="tools">
+        <section>
+          <h3>Trim</h3>
+          <div class="row">
+            <input id="trimStart" type="number" step="0.1" min="0" value="0" aria-label="Start in seconds">
+            <span>to</span>
+            <input id="trimEnd" type="number" step="0.1" min="0.5" value="10" aria-label="End in seconds">
+            <span>seconds</span>
+          </div>
+          <div class="row">
+            <button class="btn" onclick="setTrimFromVideo('start')">Start here</button>
+            <button class="btn" onclick="setTrimFromVideo('end')">End here</button>
+            <button class="btn primary" onclick="doTrim(false)">Save trimmed copy</button>
+          </div>
+        </section>
+        <section>
+          <h3>Share a smaller copy</h3>
+          <div class="row">
+            <button class="btn" onclick="doCompress(10)">10 MB</button>
+            <button class="btn" onclick="doCompress(25)">25 MB</button>
+            <button class="btn" onclick="doCompress(50)">50 MB</button>
+            <button class="btn" onclick="doGif()">GIF, 5 seconds</button>
+          </div>
+        </section>
+        <section>
+          <h3>Sound</h3>
+          <div class="row">
+            <button class="btn" onclick="doAudio('mute-mic', 'Removing the microphone')">Remove mic</button>
+            <button class="btn" onclick="doAudio('mix', 'Mixing the tracks')">Mix tracks</button>
+            <button class="btn" onclick="doAudio('mute-all', 'Muting the clip')">Mute</button>
+            <button class="btn" onclick="doAudio('extract-mp3', 'Exporting the sound')">Export MP3</button>
+          </div>
+        </section>
+        <section>
+          <h3>Tags</h3>
+          <div class="row">
+            <input id="mTags" type="text" placeholder="clutch, ranked" aria-label="Tags, separated by commas">
+            <button class="btn" onclick="saveClipMeta()">Save tags</button>
+          </div>
+        </section>
       </div>
     </div>
   </div>
 </div>
 
 <div id="settingsModal" class="modal-bg" onclick="if(event.target===this) closeSettings()">
-  <div class="modal" style="max-width:560px">
-    <div class="row" style="justify-content:space-between">
-      <strong>Clipz Settings (Local Only)</strong>
-      <button class="btn" onclick="closeSettings()">Close</button>
-    </div>
-    <div class="tool-box">
-      <label>Replay Buffer (seconds) <input id="cfgReplay" type="number" min="5" max="1800"></label>
-      <label>FPS <input id="cfgFps" type="number" min="15" max="240"></label>
-      <label>Bitrate / Quality <input id="cfgQuality" type="text"></label>
-      <label>Max Storage (GB) <input id="cfgStorage" type="number" step="1" min="1"></label>
-      <label><input id="cfgAutoClip" type="checkbox"> Enable Auto-Clipping (GSI / Logs / Audio)</label>
-      <label><input id="cfgOrganize" type="checkbox"> Organize Clips in Per-Game Folders</label>
-      <button class="btn primary" onclick="saveSettings()">Save Config</button>
+  <div class="modal small" role="dialog" aria-modal="true" aria-labelledby="sTitle">
+    <div class="modal-body">
+      <div class="modal-head"><h2 id="sTitle">Settings</h2></div>
+      <label class="field">Replay length in seconds <input id="cfgReplay" type="number" min="5" max="1800"></label>
+      <label class="field">Frames per second <input id="cfgFps" type="number" min="15" max="240"></label>
+      <label class="field">Bitrate or quality <input id="cfgQuality" type="text"></label>
+      <label class="field">Storage limit in GB <input id="cfgStorage" type="number" step="1" min="1"></label>
+      <label class="check"><input id="cfgAutoClip" type="checkbox"> Save highlights automatically</label>
+      <label class="check"><input id="cfgOrganize" type="checkbox"> Keep each game in its own folder</label>
+      <div class="row">
+        <button class="btn primary" onclick="saveSettings()">Save settings</button>
+        <button class="btn" onclick="closeSettings()">Cancel</button>
+      </div>
     </div>
   </div>
 </div>
 
-<div id="toast" class="toast"></div>
+<div id="toast" class="toast" role="status"></div>
 
 <script>
 let activeGame = "";
 let favOnly = false;
 let currentClip = null;
 let cachedConfig = null;
+const $ = (id) => document.getElementById(id);
 
 function toast(msg) {
-  const el = document.getElementById("toast");
+  const el = $("toast");
   el.textContent = msg;
   el.style.display = "block";
   clearTimeout(el._t);
   el._t = setTimeout(() => el.style.display = "none", 3200);
 }
+window.addEventListener("unhandledrejection", (event) => toast(event.reason?.message || "Something went wrong"));
+window.addEventListener("keydown", (event) => { if (event.key === "Escape") { closeModal(); closeSettings(); } });
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
 
 function fmtBytes(b) {
   if (!b) return "0 B";
-  const u = ["B","KB","MB","GB"]; let i = 0; let v = b;
+  const u = ["B", "KB", "MB", "GB"]; let i = 0; let v = b;
   while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
-  return v.toFixed(1) + " " + u[i];
+  return v.toFixed(v < 10 && i > 1 ? 1 : 0) + " " + u[i];
+}
+
+function fmtLength(seconds) {
+  const s = Math.max(0, Math.round(seconds || 0));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function fmtWhen(created) {
+  if (!created) return "";
+  const d = new Date(created * 1000), now = new Date();
+  const days = Math.round((new Date(now.toDateString()) - new Date(d.toDateString())) / 86400000);
+  const time = d.toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
+  const day = days === 0 ? "Today" : days === 1 ? "Yesterday"
+    : days > 1 && days < 7 ? d.toLocaleDateString([], {weekday: "long"})
+    : d.toLocaleDateString([], {month: "short", day: "numeric", ...(d.getFullYear() === now.getFullYear() ? {} : {year: "numeric"})});
+  return `${day}, ${time}`;
 }
 
 async function api(path, opts = {}) {
@@ -223,121 +315,132 @@ async function api(path, opts = {}) {
   return data;
 }
 
+function send(method, path, body) {
+  return api(path, {method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(body || {})});
+}
+
+function navItem(label, count, game) {
+  const b = el("button", "nav-item" + (activeGame === game ? " active" : ""));
+  b.append(el("span", "", label), el("span", "", count));
+  if (activeGame === game) b.setAttribute("aria-current", "page");
+  b.onclick = () => { activeGame = game; refreshAll(); };
+  return b;
+}
+
 async function refreshAll() {
   const status = await api("/api/status");
-  const pill = document.getElementById("daemonStatus");
-  pill.textContent = status.recorder_running ? "Replay ON" : "Idle";
-  pill.className = "pill" + (status.recorder_running ? " live" : "");
-  document.getElementById("storageText").textContent =
-    `Storage: ${fmtBytes(status.total_bytes)} / ${status.max_storage_gb} GB`;
-
-  const nav = document.getElementById("navGames");
-  nav.innerHTML = "";
-  const allBtn = document.createElement("button");
-  allBtn.className = "nav-item" + (activeGame === "" ? " active" : "");
-  allBtn.innerHTML = `<span>All Clips</span><span>${status.total_clips}</span>`;
-  allBtn.onclick = () => { activeGame = ""; refreshAll(); };
-  nav.appendChild(allBtn);
-
-  for (const g of status.games) {
-    const b = document.createElement("button");
-    b.className = "nav-item" + (activeGame === g.game ? " active" : "");
-    b.innerHTML = `<span>${g.game}</span><span>${g.count}</span>`;
-    b.onclick = () => { activeGame = g.game; refreshAll(); };
-    nav.appendChild(b);
-  }
+  const state = $("daemonStatus");
+  state.textContent = status.recorder_running ? "Replay on" : "Replay off";
+  state.className = "status" + (status.recorder_running ? " live" : "");
+  $("storageText").textContent = `${fmtBytes(status.total_bytes)} of ${status.max_storage_gb} GB used`;
+  const share = status.total_bytes / (status.max_storage_gb * 1024 ** 3);
+  $("storageBar").style.width = `${Math.min(100, Math.max(0, share * 100 || 0))}%`;
+  $("storageBar").className = share > 0.9 ? "full" : "";
+  $("heading").textContent = activeGame || "All clips";
+  $("navGames").replaceChildren(
+    navItem("All clips", status.total_clips, ""),
+    ...status.games.map((g) => navItem(g.game, g.count, g.game)),
+  );
   await loadClips();
 }
 
+function star() {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  use.setAttribute("href", "#star");
+  svg.setAttribute("class", "star"); svg.append(use);
+  return svg;
+}
+
+function clipCard(c) {
+  const card = el("button", "card");
+  card.title = c.filename;
+  card.onclick = () => openClip(c);
+  const thumb = el("span", "thumb");
+  if (c.thumbnail_path) {
+    const img = el("img");
+    img.src = `/api/thumb/${c.id}`; img.loading = "lazy"; img.alt = "";
+    thumb.append(img);
+  }
+  if (c.edit) thumb.append(el("span", "badge edit", c.edit));
+  thumb.append(el("span", "badge length", fmtLength(c.duration_sec)));
+  if (c.favorite) {
+    const kept = el("span", "kept");
+    kept.setAttribute("role", "img"); kept.setAttribute("aria-label", "Favorite");
+    kept.append(star());
+    thumb.append(kept);
+  }
+  const line = el("span", "card-line");
+  line.append(el("span", "", c.game), el("span", "", fmtWhen(c.created_at)));
+  card.append(thumb, el("span", "card-title", c.title), line);
+  return card;
+}
+
 async function loadClips() {
-  const q = encodeURIComponent(document.getElementById("searchBox").value || "");
-  const g = encodeURIComponent(activeGame);
-  const data = await api(`/api/clips?game=${g}&search=${q}&favorites=${favOnly ? 1 : 0}`);
-  const grid = document.getElementById("clipGrid");
-  grid.innerHTML = "";
-  if (!data.clips.length) {
-    grid.innerHTML = `<div style="color:var(--muted)">No clips found yet. Press your hotkey or click Save Clip.</div>`;
-    return;
-  }
-  for (const c of data.clips) {
-    const card = document.createElement("div");
-    card.className = "card";
-    card.onclick = () => openClip(c);
-    const thumb = c.thumbnail_path ? `/api/thumb/${c.id}` : "";
-    const autoCls = c.trigger_type !== "Manual" ? " auto" : "";
-    card.innerHTML = `
-      ${thumb ? `<img class="thumb" src="${thumb}" loading="lazy">` : `<div class="thumb"></div>`}
-      <div class="card-body">
-        <div class="card-title" title="${c.filename}">${c.favorite ? "★ " : ""}${c.filename}</div>
-        <div class="badges">
-          <span class="badge">${c.game}</span>
-          <span class="badge${autoCls}">${c.trigger_type}</span>
-        </div>
-        <div class="meta">
-          <span>${(c.duration_sec || 0).toFixed(1)}s · ${c.width}x${c.height}</span>
-          <span>${fmtBytes(c.size_bytes)}</span>
-        </div>
-      </div>`;
-    grid.appendChild(card);
-  }
+  const q = encodeURIComponent($("searchBox").value || "");
+  const data = await api(`/api/clips?game=${encodeURIComponent(activeGame)}&search=${q}&favorites=${favOnly ? 1 : 0}`);
+  const grid = $("clipGrid");
+  if (data.clips.length) { grid.replaceChildren(...data.clips.map(clipCard)); return; }
+  grid.replaceChildren(el("p", "empty", $("searchBox").value ? "No clips match that search."
+    : favOnly ? "No favorites yet. Open a clip and choose the star to keep it safe from storage clean-up."
+    : "No clips yet. Press your hotkey in a game, or choose Save clip."));
 }
 
 function toggleFavFilter() {
   favOnly = !favOnly;
-  document.getElementById("favBtn").className = "btn" + (favOnly ? " primary" : "");
+  $("favBtn").className = "btn" + (favOnly ? " on" : "");
+  $("favBtn").setAttribute("aria-pressed", favOnly);
   loadClips();
+}
+
+function showFavorite() {
+  $("mFavBtn").className = "btn" + (currentClip.favorite ? " starred" : "");
+  $("mFavText").textContent = currentClip.favorite ? "Remove from favorites" : "Add to favorites";
 }
 
 function openClip(c) {
   currentClip = c;
-  document.getElementById("mTitle").textContent = c.filename;
-  document.getElementById("mFavBtn").textContent = c.favorite ? "★ Favorited" : "☆ Favorite";
-  document.getElementById("mTags").value = c.tags || "";
-  document.getElementById("trimStart").value = "0";
-  document.getElementById("trimEnd").value = Math.max(1, (c.duration_sec || 10)).toFixed(1);
-  const v = document.getElementById("mVideo");
-  v.src = `/api/media/${c.id}`;
-  document.getElementById("playerModal").classList.add("open");
+  $("mTitle").textContent = c.title;
+  const facts = [c.game, fmtWhen(c.created_at), `${c.width}×${c.height}`, fmtBytes(c.size_bytes)];
+  $("mLine").replaceChildren(...facts.filter(Boolean).map((fact) => el("span", "", fact)));
+  showFavorite();
+  $("mTags").value = c.tags || "";
+  $("trimStart").value = "0";
+  $("trimEnd").value = Math.max(1, (c.duration_sec || 10)).toFixed(1);
+  $("mVideo").src = `/api/media/${c.id}`;
+  $("playerModal").classList.add("open");
+  $("mClose").focus();
 }
 
 function closeModal() {
-  const v = document.getElementById("mVideo");
-  v.pause(); v.src = "";
-  document.getElementById("playerModal").classList.remove("open");
+  const v = $("mVideo");
+  v.pause(); v.removeAttribute("src"); v.load();
+  $("playerModal").classList.remove("open");
 }
 
 function setTrimFromVideo(which) {
-  const t = document.getElementById("mVideo").currentTime.toFixed(1);
-  document.getElementById(which === "start" ? "trimStart" : "trimEnd").value = t;
+  $(which === "start" ? "trimStart" : "trimEnd").value = $("mVideo").currentTime.toFixed(1);
 }
 
 async function toggleClipFav() {
   if (!currentClip) return;
   const fav = !currentClip.favorite;
-  await api(`/api/clips/${currentClip.id}`, {
-    method: "PATCH",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({favorite: fav})
-  });
+  await send("PATCH", `/api/clips/${currentClip.id}`, {favorite: fav});
   currentClip.favorite = fav ? 1 : 0;
-  document.getElementById("mFavBtn").textContent = fav ? "★ Favorited" : "☆ Favorite";
-  toast(fav ? "Marked favorite (protected from auto-cleanup)" : "Removed favorite");
+  showFavorite();
+  toast(fav ? "Added to favorites. Clean-up will never delete it." : "Removed from favorites");
   refreshAll();
 }
 
 async function saveClipMeta() {
   if (!currentClip) return;
-  await api(`/api/clips/${currentClip.id}`, {
-    method: "PATCH",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({tags: document.getElementById("mTags").value})
-  });
-  toast("Saved metadata");
+  await send("PATCH", `/api/clips/${currentClip.id}`, {tags: $("mTags").value});
+  toast("Tags saved");
   refreshAll();
 }
 
 async function deleteCurrent() {
-  if (!currentClip || !confirm("Delete this clip permanently from disk?")) return;
+  if (!currentClip || !confirm("Delete this clip from your computer? This can't be undone.")) return;
   await api(`/api/clips/${currentClip.id}`, {method: "DELETE"});
   closeModal();
   toast("Clip deleted");
@@ -346,103 +449,85 @@ async function deleteCurrent() {
 
 async function doTrim(accurate) {
   if (!currentClip) return;
-  toast("Trimming clip...");
-  const start = parseFloat(document.getElementById("trimStart").value);
-  const end = parseFloat(document.getElementById("trimEnd").value);
-  await api(`/api/clips/${currentClip.id}/trim`, {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({start, end, accurate})
-  });
-  toast("Trimmed clip added to library");
+  toast("Trimming");
+  await send("POST", `/api/clips/${currentClip.id}/trim`,
+    {start: parseFloat($("trimStart").value), end: parseFloat($("trimEnd").value), accurate});
+  toast("Trimmed copy saved");
   refreshAll();
 }
 
 async function doCompress(mb) {
   if (!currentClip) return;
-  toast(`Compressing for ${mb} MB...`);
-  await api(`/api/clips/${currentClip.id}/compress`, {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({target_mb: mb})
-  });
-  toast(`Saved ${mb} MB compressed copy`);
+  toast(`Making a copy under ${mb} MB`);
+  await send("POST", `/api/clips/${currentClip.id}/compress`, {target_mb: mb});
+  toast(`Copy under ${mb} MB saved`);
   refreshAll();
 }
 
-async function doAudio(mode) {
+async function doAudio(mode, doing) {
   if (!currentClip) return;
-  toast(`Processing audio (${mode})...`);
-  await api(`/api/clips/${currentClip.id}/audio`, {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({mode})
-  });
-  toast(`Audio tool complete (${mode})`);
+  toast(doing);
+  await send("POST", `/api/clips/${currentClip.id}/audio`, {mode});
+  toast("Saved as a new file");
   refreshAll();
 }
 
 async function doGif() {
   if (!currentClip) return;
-  const start = parseFloat(document.getElementById("trimStart").value) || 0;
-  const end = Math.min(start + 5, parseFloat(document.getElementById("trimEnd").value) || (start + 5));
-  toast("Exporting GIF...");
-  await api(`/api/clips/${currentClip.id}/gif`, {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({start, end})
-  });
-  toast("GIF exported next to clip");
+  const start = parseFloat($("trimStart").value) || 0;
+  const end = Math.min(start + 5, parseFloat($("trimEnd").value) || (start + 5));
+  toast("Making the GIF");
+  await send("POST", `/api/clips/${currentClip.id}/gif`, {start, end});
+  toast("GIF saved next to the clip");
 }
 
 async function saveNow() {
-  try {
-    await api("/api/actions/save", {method: "POST"});
-    toast("Replay save signal sent!");
-    setTimeout(refreshAll, 1800);
-  } catch (e) { toast(e.message); }
+  const before = (await api("/api/status")).newest_clip;
+  await send("POST", "/api/actions/save");
+  toast("Saving the clip");
+  for (let i = 0; i < 24; i++) {  // the recorder needs a moment to write it
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    if ((await api("/api/status")).newest_clip !== before) { toast("Clip saved"); return refreshAll(); }
+  }
+  toast("This is taking longer than usual. The clip shows up here once it's written.");
 }
 
 async function takeShot() {
-  try {
-    await api("/api/actions/screenshot", {method: "POST"});
-    toast("Screenshot captured");
-  } catch (e) { toast(e.message); }
+  await send("POST", "/api/actions/screenshot");
+  toast("Screenshot saved");
 }
 
 async function runCleanup() {
-  const res = await api("/api/actions/cleanup", {method: "POST"});
-  toast(`Cleanup complete (${res.removed} clips pruned)`);
+  const res = await send("POST", "/api/actions/cleanup");
+  toast(res.removed === 0 ? "Nothing to clean up" : res.removed === 1 ? "Deleted 1 old clip" : `Deleted ${res.removed} old clips`);
   refreshAll();
 }
 
 async function openSettings() {
   cachedConfig = await api("/api/config");
-  document.getElementById("cfgReplay").value = cachedConfig.recorder.replay_seconds;
-  document.getElementById("cfgFps").value = cachedConfig.recorder.fps;
-  document.getElementById("cfgQuality").value = cachedConfig.recorder.quality;
-  document.getElementById("cfgStorage").value = cachedConfig.general.max_storage_gb;
-  document.getElementById("cfgAutoClip").checked = !!cachedConfig.autoclip.enabled;
-  document.getElementById("cfgOrganize").checked = !!cachedConfig.general.organize_by_game;
-  document.getElementById("settingsModal").classList.add("open");
+  $("cfgReplay").value = cachedConfig.recorder.replay_seconds;
+  $("cfgFps").value = cachedConfig.recorder.fps;
+  $("cfgQuality").value = cachedConfig.recorder.quality;
+  $("cfgStorage").value = cachedConfig.general.max_storage_gb;
+  $("cfgAutoClip").checked = !!cachedConfig.autoclip.enabled;
+  $("cfgOrganize").checked = !!cachedConfig.general.organize_by_game;
+  $("settingsModal").classList.add("open");
+  $("cfgReplay").focus();
 }
 
-function closeSettings() { document.getElementById("settingsModal").classList.remove("open"); }
+function closeSettings() { $("settingsModal").classList.remove("open"); }
 
 async function saveSettings() {
-  cachedConfig.recorder.replay_seconds = parseInt(document.getElementById("cfgReplay").value, 10) || 60;
-  cachedConfig.recorder.fps = parseInt(document.getElementById("cfgFps").value, 10) || 60;
-  cachedConfig.recorder.quality = document.getElementById("cfgQuality").value || "20000";
-  cachedConfig.general.max_storage_gb = parseFloat(document.getElementById("cfgStorage").value) || 50;
-  cachedConfig.autoclip.enabled = document.getElementById("cfgAutoClip").checked;
-  cachedConfig.general.organize_by_game = document.getElementById("cfgOrganize").checked;
-  await api("/api/config", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify(cachedConfig)
-  });
+  cachedConfig.recorder.replay_seconds = parseInt($("cfgReplay").value, 10) || 60;
+  cachedConfig.recorder.fps = parseInt($("cfgFps").value, 10) || 60;
+  cachedConfig.recorder.quality = $("cfgQuality").value || "20000";
+  cachedConfig.general.max_storage_gb = parseFloat($("cfgStorage").value) || 50;
+  cachedConfig.autoclip.enabled = $("cfgAutoClip").checked;
+  cachedConfig.general.organize_by_game = $("cfgOrganize").checked;
+  await send("POST", "/api/config", cachedConfig);
   closeSettings();
-  toast("Settings saved (restart daemon to apply capture and auto-clip changes)");
+  toast("Settings saved. Recording changes apply the next time the replay buffer starts.");
+  refreshAll();
 }
 
 refreshAll();
@@ -450,6 +535,21 @@ refreshAll();
 </body>
 </html>
 """
+
+_COLORS = " ".join(f"--{name.replace('_', '-')}: {value};" for name, value in PALETTE.items())
+UI_HTML = _PAGE.replace("/* palette */", _COLORS).replace("<!-- icon -->", CLIPZ_ICON_SVG.strip())
+
+
+def _for_display(clip: dict[str, Any]) -> dict[str, Any]:
+    """The library row plus the headline and edit label. The page writes the game underneath, so the title needn't."""
+    return {**clip, "title": catalog.title_of(clip, game_known=True), "edit": catalog.edit_label(clip)}
+
+
+class _LocalServer(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        """Skips looking up this computer's name: macOS would ask if Clipz may "find devices on local networks"."""
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = str(self.server_address[0]), int(self.server_address[1])
 
 
 def create_ui_server(
@@ -459,7 +559,7 @@ def create_ui_server(
     db: ClipDatabase | None = None,
     cfg_path: Path | None = None,
 ) -> ThreadingHTTPServer:
-    """Create the local-only HTTP server for Clipz's UI & clip tools."""
+    """Create the local HTTP server for the clip library page and its tools."""
     database = db or ClipDatabase()
 
     class Handler(BaseHTTPRequestHandler):
@@ -564,9 +664,24 @@ def create_ui_server(
                 self.wfile.write(raw)
                 return
 
+            if path == "/icon.svg":
+                raw = CLIPZ_ICON_SVG.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if path.startswith("/fonts/"):
+                fonts = {font.name: font for font in _FONT_DIR.glob("*.ttf")}
+                self._serve_file(fonts.get(path.removeprefix("/fonts/"), _FONT_DIR / "missing"))
+                return
+
             if path == "/api/status":
                 cfg = load_config(cfg_path)
                 games = database.list_games()
+                newest = database.list_clips(limit=1)
                 self._send_json(
                     200,
                     {
@@ -575,6 +690,7 @@ def create_ui_server(
                         "max_storage_gb": cfg["general"]["max_storage_gb"],
                         "total_clips": sum(int(g["count"]) for g in games),
                         "games": games,
+                        "newest_clip": newest[0]["id"] if newest else None,
                     },
                 )
                 return
@@ -583,7 +699,8 @@ def create_ui_server(
                 game = (qs.get("game") or [""])[0] or None
                 search = (qs.get("search") or [""])[0] or None
                 favs = (qs.get("favorites") or ["0"])[0] == "1"
-                self._send_json(200, {"clips": database.list_clips(game=game, search=search, favorites_only=favs)})
+                clips = database.list_clips(game=game, search=search, favorites_only=favs)
+                self._send_json(200, {"clips": [_for_display(clip) for clip in clips]})
                 return
 
             if path == "/api/config":
@@ -635,7 +752,7 @@ def create_ui_server(
                 if path == "/api/actions/save":
                     ok = trigger_save_clip(trigger="Manual")
                     if not ok:
-                        self._send_json(409, {"error": "Replay daemon is not running. Start with: clipz daemon"})
+                        self._send_json(409, {"error": "The replay buffer is off. Open the Clipz app, or run: clipz daemon"})
                         return
                     self._send_json(200, {"ok": True})
                     return
@@ -726,4 +843,4 @@ def create_ui_server(
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return _LocalServer((host, port), Handler)

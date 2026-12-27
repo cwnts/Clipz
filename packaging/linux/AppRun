@@ -1,0 +1,8 @@
+#!/bin/sh
+# Opens the app. With one of the command line's commands (daemon, save, doctor and so on) it runs that instead.
+here="$(dirname "$(readlink -f "$0")")/usr/lib/clipz"
+case "${1:-}" in
+    "" | --background | --minimized | --smoke-test) exec "$here/Clipz" "$@" ;;
+    app) shift; exec "$here/Clipz" "$@" ;;
+    *) exec "$here/clipz-cli" "$@" ;;
+esac

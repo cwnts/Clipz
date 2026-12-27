@@ -14,9 +14,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import sysinfo
+from . import macos, sysinfo
 from .config import cache_dir
 from .db import ClipDatabase
+
+
+_SAMPLE_SIZE = (48, 27)
 
 
 @dataclass(frozen=True)
@@ -29,9 +32,27 @@ class MediaInfo:
     audio_tracks: int
 
 
+def _run(cmd: list[str], *, timeout: float, check: bool = False) -> subprocess.CompletedProcess[str]:
+    """Run ffmpeg/ffprobe quietly: output captured, never waiting for input, no console window on Windows."""
+    return subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=check,
+        **sysinfo.no_window_kwargs(),
+    )
+
+
 def notify(title: str, body: str, *, enabled: bool = True) -> None:
-    """Send a lightweight desktop notification via libnotify if available."""
+    """Show a short desktop notification, if this system has a way to do that."""
     if not enabled:
+        return
+    if sysinfo.IS_MACOS:
+        macos.notify(title, body)
         return
     if sysinfo.IS_WINDOWS:
         _notify_windows(title, body)
@@ -93,7 +114,7 @@ def probe_media(filepath: Path) -> MediaInfo:
     if not shutil.which("ffprobe") or not filepath.is_file():
         return MediaInfo(0.0, size_bytes, 0, 0, 0.0, 0)
 
-    res = subprocess.run(
+    res = _run(
         [
             "ffprobe",
             "-v",
@@ -104,8 +125,6 @@ def probe_media(filepath: Path) -> MediaInfo:
             "-show_streams",
             str(filepath),
         ],
-        capture_output=True,
-        text=True,
         timeout=15.0,
         check=False,
     )
@@ -168,15 +187,98 @@ def generate_thumbnail(filepath: Path, output_path: Path | None = None, at_sec: 
         "5",
         str(target),
     ]
-    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20.0, check=False)
+    res = _run(cmd, timeout=20.0, check=False)
     if res.returncode == 0 and target.is_file() and target.stat().st_size > 0:
         return target
     return None
 
 
+def _sample_frames(filepath: Path, duration: float, count: int = 14) -> list[tuple[float, bytes]]:
+    """Tiny RGB stills spread over the clip. Only keyframes are decoded, so even a long clip takes a moment."""
+    width, height = _SAMPLE_SIZE
+    cmd = [
+        "ffmpeg", "-v", "error", "-threads", "1", "-skip_frame", "nokey", "-i", str(filepath), "-map", "0:v:0", "-vf",
+        f"fps={count}/{duration:.3f},scale={width}:{height}:flags=area", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ]  # fmt: skip
+    cmd, extra = sysinfo.background_command(cmd)
+    try:
+        res = subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=45.0, check=False, **extra
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    size = width * height * 3
+    step = duration / count
+    return [(i * step, res.stdout[i * size : (i + 1) * size]) for i in range(len(res.stdout) // size)]
+
+
+def _still_score(frame: bytes) -> float:
+    """Prefer bright, colourful, detailed frames over black scopes, loading screens and flashes."""
+    lumas: list[float] = []
+    warm: list[int] = []
+    cool: list[float] = []
+    for i in range(0, len(frame), 3):
+        r, g, b = frame[i], frame[i + 1], frame[i + 2]
+        lumas.append(0.299 * r + 0.587 * g + 0.114 * b)
+        warm.append(r - g)
+        cool.append((r + g) / 2 - b)
+    count = len(lumas) or 1
+
+    def spread(values: list[Any]) -> tuple[float, float]:
+        mean = sum(values) / count
+        return mean, math.sqrt(sum((v - mean) ** 2 for v in values) / count)
+
+    mean_luma, contrast = spread(lumas)
+    warm_mean, warm_dev = spread(warm)
+    cool_mean, cool_dev = spread(cool)
+    colour = math.hypot(warm_dev, cool_dev) + 0.3 * math.hypot(warm_mean, cool_mean)
+    dark = sum(1 for v in lumas if v < 18) / count
+    blown = sum(1 for v in lumas if v > 238) / count
+    return colour + 0.55 * contrast + 0.12 * min(mean_luma, 120.0) - 170 * max(0.0, dark - 0.12) - 130 * max(0.0, blown - 0.2)
+
+
+def pick_still_time(filepath: Path, duration: float, key_moment: float) -> float:
+    """The moment that makes the best picture of a clip: a good-looking frame, ideally close to the action."""
+    if duration <= 0:
+        return 0.0
+    best, best_score = min(max(0.0, key_moment), max(0.0, duration - 0.2)), float("-inf")
+    for at, frame in _sample_frames(filepath, duration):
+        if at < min(1.0, duration * 0.05):
+            continue
+        closeness = 1.0 - min(1.0, abs(at - key_moment) / max(6.0, duration * 0.5))
+        score = _still_score(frame) + 16.0 * closeness
+        if score > best_score:
+            best, best_score = at, score
+    return min(best, max(0.0, duration - 0.2))
+
+
+def extract_still(filepath: Path, at_sec: float, output_path: Path, *, width: int = 640, quality: int = 4) -> Path | None:
+    """Save one frame as a JPEG no wider than `width`. Returns None instead of raising: pictures are optional."""
+    if not shutil.which("ffmpeg") or not filepath.is_file():
+        return None
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    partial = output_path.with_name(f".{output_path.stem}.{os.getpid()}.{threading.get_ident()}.jpg")
+    cmd = [
+        "ffmpeg", "-y", "-v", "error", "-ss", f"{max(0.0, at_sec):.3f}", "-i", str(filepath), "-frames:v", "1", "-vf",
+        f"scale='min({width},iw)':-2:flags=lanczos", "-q:v", str(quality), str(partial),
+    ]  # fmt: skip
+    cmd, extra = sysinfo.background_command(cmd)
+    try:
+        res = subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30.0, check=False, **extra
+        )
+        if res.returncode == 0 and partial.is_file() and partial.stat().st_size > 0:
+            partial.replace(output_path)
+            return output_path
+    except (OSError, subprocess.SubprocessError):
+        pass
+    partial.unlink(missing_ok=True)
+    return None
+
+
 def _require_ffmpeg() -> None:
     if not shutil.which("ffmpeg"):
-        raise RuntimeError("ffmpeg is not installed. Run: sudo pacman -S ffmpeg")
+        raise RuntimeError(f"ffmpeg was not found. {sysinfo.ffmpeg_install_hint()}")
 
 
 def trim_clip(
@@ -248,7 +350,7 @@ def trim_clip(
             str(out),
         ]
 
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=180.0, check=False)
+    res = _run(cmd, timeout=180.0, check=False)
     if res.returncode != 0 or not out.is_file():
         raise RuntimeError(f"Trim failed: {res.stderr.strip()[-400:]}")
     return out
@@ -310,7 +412,7 @@ def compress_for_target_size(
         cmd.append("-an")
     cmd.extend(["-movflags", "+faststart", str(out)])
 
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=300.0, check=False)
+    res = _run(cmd, timeout=300.0, check=False)
     if res.returncode != 0 or not out.is_file():
         raise RuntimeError(f"Compression failed: {res.stderr.strip()[-400:]}")
     return out
@@ -391,7 +493,7 @@ def process_audio_tracks(
     else:
         raise ValueError(f"Unknown audio mode: {mode}")
 
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=180.0, check=False)
+    res = _run(cmd, timeout=180.0, check=False)
     if res.returncode != 0 or not out.is_file():
         raise RuntimeError(f"Audio processing failed: {res.stderr.strip()[-400:]}")
     return out
@@ -432,7 +534,7 @@ def export_gif(
         "0",
         str(out),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=180.0, check=False)
+    res = _run(cmd, timeout=180.0, check=False)
     if res.returncode != 0 or not out.is_file():
         raise RuntimeError(f"GIF export failed: {res.stderr.strip()[-400:]}")
     return out
@@ -445,7 +547,7 @@ def extract_frame(input_path: Path, at_sec: float, output_path: Path | None = No
         raise FileNotFoundError(f"Clip not found: {input_path}")
     out = output_path or input_path.with_name(f"{input_path.stem}_frame_{int(max(0.0, at_sec) * 1000)}ms.png")
     cmd = ["ffmpeg", "-y", "-ss", f"{max(0.0, at_sec):.3f}", "-i", str(input_path), "-frames:v", "1", str(out)]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60.0, check=False)
+    res = _run(cmd, timeout=60.0, check=False)
     if res.returncode != 0 or not out.is_file():
         raise RuntimeError(f"Frame export failed: {res.stderr.strip()[-400:]}")
     return out
@@ -485,7 +587,7 @@ def remove_segment(
             "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(listing),
             "-map", "0", "-c", "copy", "-movflags", "+faststart", str(out),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300.0, check=False)
+        res = _run(cmd, timeout=300.0, check=False)
         if res.returncode != 0 or not out.is_file():
             raise RuntimeError(f"Cut failed: {res.stderr.strip()[-400:]}")
     return out
@@ -514,7 +616,9 @@ def generate_timeline_strip(
         f"fps={frames}/{duration:.3f},scale=-2:{height},tile={frames}x1",
         "-frames:v", "1", "-q:v", "6", str(target),
     ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **sysinfo.no_window_kwargs()
+    )
     deadline = time.monotonic() + 90.0
     while True:
         try:

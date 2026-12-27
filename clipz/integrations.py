@@ -1,7 +1,8 @@
 """Auto game detection: finds supported games on this PC and writes the config files that let them talk to Clipz.
 
 Counter-Strike 2 and Dota 2 report kills through "Game State Integration" (GSI): each game reads a small
-KeyValues config file from its own folder and then POSTs events to Clipz's local listener. Those files live
+KeyValues config file from its own folder and then POSTs events to Clipz's local listener. Rocket League has a line in
+its own settings that turns its Stats API on. Those files live
 inside each game's install folder (on whichever Steam library or drive it was installed to), so finding the
 right folder by hand is exactly the step people get wrong. Clipz reads Steam's library list, locates every
 supported game, and creates, updates or repairs its config automatically.
@@ -15,9 +16,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .autoclip import generate_cs2_gsi_config, generate_dota2_gsi_config
 from .config import expand_path
-from .detector import SteamApp, steam_apps
+from .detector import SteamApp, epic_games, steam_apps
+from .games_live import profile_of, rocketleague
+from .gamestate import generate_cs2_gsi_config, generate_dota2_gsi_config
 
 FILENAME = "gamestate_integration_clipz.cfg"
 
@@ -29,7 +31,7 @@ class GameIntegration:
     app_id: str
     install_dir: str  # folder under steamapps/common (used when no manifest is found)
     cfg_subdir: str  # relative to the game's install folder
-    render: Callable[[str, int], str]
+    render: Callable[[str, int], str] | None  # the whole file, or None for a game whose own settings are changed
     note: str = ""  # something the user must do once that Clipz cannot do for them
     legacy_files: tuple[str, ...] = ()
 
@@ -52,7 +54,16 @@ INTEGRATIONS: tuple[GameIntegration, ...] = (
         install_dir="dota 2 beta",
         cfg_subdir="game/dota/cfg/gamestate_integration",
         render=generate_dota2_gsi_config,
-        note="Add the launch option -gamestateintegration in Steam (right-click Dota 2 → Properties), then restart it.",
+        note="Add the launch option -gamestateintegration in Steam (right-click Dota 2, then Properties) and restart the game.",
+    ),
+    GameIntegration(
+        key="rocketleague",
+        name="Rocket League",
+        app_id="252950",
+        install_dir="rocketleague",
+        cfg_subdir="TAGame/Config",
+        render=None,
+        note="Restart Rocket League once after it is set up.",
     ),
 )
 
@@ -87,6 +98,8 @@ def _locate(integration: GameIntegration, apps: list[SteamApp]) -> Path | None:
         candidate = library / "common" / integration.install_dir
         if candidate.is_dir():
             return candidate
+    if integration.render is None:
+        return next((game.folder for game in epic_games() if game.name == integration.name), None)
     return None
 
 
@@ -99,7 +112,8 @@ def detect(cfg: dict[str, Any] | None = None, apps: list[SteamApp] | None = None
         apps = steam_apps(extra=list(autoclip.get("extra_steam_libraries", []) or []))
     results: list[IntegrationStatus] = []
     for integration in INTEGRATIONS:
-        install_path = _locate(integration, apps)
+        profile = profile_of(integration.name)
+        install_path = _locate(integration, apps) if profile and profile.here() else None
         if install_path is None and integration.key == "cs2":
             # A folder the user configured by hand (for example a Steam install Clipz cannot see).
             manual = autoclip.get("cs2_gsi_config_dir")
@@ -109,6 +123,13 @@ def detect(cfg: dict[str, Any] | None = None, apps: list[SteamApp] | None = None
                     install_path = folder.parents[2]
         if install_path is None:
             results.append(IntegrationStatus(integration, None, None, "not_installed"))
+            continue
+        if integration.render is None:
+            folder = install_path / integration.cfg_subdir
+            own = folder / "TAStatsAPI.ini"
+            state = "installed" if rocketleague.installed(install_path) else "missing"
+            file = own if own.is_file() else folder / "DefaultStatsAPI.ini"
+            results.append(IntegrationStatus(integration, install_path, file, state))
             continue
         cfg_file = install_path / integration.cfg_subdir / FILENAME
         expected = _normalize(integration.render(host, port))
@@ -127,6 +148,9 @@ def install(status: IntegrationStatus, host: str = "127.0.0.1", port: int = 7421
     """Create or update one game's config file (and retire a duplicate left by an older version)."""
     if status.install_path is None or status.cfg_file is None:
         raise FileNotFoundError(f"{status.name} is not installed")
+    if status.integration.render is None:
+        status.cfg_file, status.state = rocketleague.install(status.install_path), "installed"
+        return status.cfg_file
     folder = status.cfg_file.parent
     folder.mkdir(parents=True, exist_ok=True)
     status.cfg_file.write_text(status.integration.render(host, port), encoding="utf-8")

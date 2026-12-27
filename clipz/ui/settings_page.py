@@ -1,66 +1,144 @@
-"""Settings page: grouped cards, a section list, live hotkey status and an unsaved-changes footer."""
+"""Settings: a list of topics, plain-language rows, live hotkey status, and a save bar that shows up when needed."""
 
 from __future__ import annotations
 
 import copy
-import os
+import traceback
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from PyQt6 import QtCore, QtWidgets
+from PyQt6 import QtCore, QtGui, QtWidgets
 
-from .. import autostart
-from .. import integrations
+from .. import __version__, autostart, detector, integrations
 from ..config import DEFAULT_CONFIG, expand_path
-from ..sysinfo import IS_WINDOWS
 from ..global_shortcuts import (
     HOTKEY_LABELS,
     HotkeyState,
     global_shortcut_problem,
     global_shortcut_warning,
 )
-from . import icons
+from ..games_live import LOUD_WORKS_HERE
+from ..sysinfo import IS_MACOS, IS_WINDOWS
+from .cards import edge
+from .game_rules import GameRules
+from .gameart import GameArt
 from .watcher_dialog import WatcherDialog
-from .widgets import SettingsCard, ShortcutRow, ToggleSwitch, repolish, setting_row
+from .widgets import Decimal, Number, SettingsCard, ShortcutRow, ToggleSwitch, setting_row
 
 Qt = QtCore.Qt
 
 SHORTCUT_LABELS: dict[str, str] = {**HOTKEY_LABELS, "open_settings": "Open settings"}
 
 _SECTIONS = [
-    ("general", "General", "settings"),
-    ("capture", "Capture", "video"),
-    ("library", "Library", "drive"),
-    ("autoclip", "Auto-clip", "bolt"),
-    ("overlay", "Game bar", "gamepad"),
-    ("shortcuts", "Shortcuts", "keyboard"),
+    ("general", "General"),
+    ("capture", "Recording"),
+    ("library", "Library"),
+    ("autoclip", "Auto-clipping"),
+    ("overlay", "Overlay"),
+    ("shortcuts", "Hotkeys"),
 ]
+_IS_LINUX = not (IS_WINDOWS or IS_MACOS)
+_MAC_MIC = ("default", "The one your Mac uses")
+_FIELD = 210  # every control in the right column is this wide, so they line up
 
 
 class _GamesWorker(QtCore.QThread):
-    """Scans Steam libraries off the UI thread (they can live on a sleeping external drive)."""
+    """Looks through the game libraries off the UI thread (they can live on a sleeping external drive)."""
 
-    done = QtCore.pyqtSignal(list)
+    done = QtCore.pyqtSignal(list, list)  # names of the installed games, state of the files that some of them need
 
     def __init__(self, cfg: dict[str, Any], parent: QtCore.QObject | None = None) -> None:
         super().__init__(parent)
         self._cfg = cfg
 
     def run(self) -> None:
+        names: list[str] = []
+        statuses: list[Any] = []
         try:
-            results = integrations.detect(self._cfg)
+            names = [game.name for game in detector.games_on_this_computer(self._cfg)]
+            statuses = integrations.detect(self._cfg)
         except Exception:  # noqa: BLE001 (a scan problem must not break the settings page)
-            results = []
-        self.done.emit(results)
+            traceback.print_exc()
+        self.done.emit(names, statuses)
+
+
+class Choice(QtWidgets.QComboBox):
+    """A list that shows plain words and stores the config's own values."""
+
+    def __init__(self, options: list[tuple[str, str]], *, editable: bool = False) -> None:
+        super().__init__()
+        self.setEditable(editable)
+        if editable:
+            self.setInsertPolicy(QtWidgets.QComboBox.InsertPolicy.NoInsert)
+        self.set_options(options)
+
+    def set_options(self, options: list[tuple[str, str]]) -> None:
+        self.clear()
+        for value, label in options:
+            self.addItem(label, value)
+
+    def value(self) -> str:
+        text = self.currentText().strip()
+        index = self.findText(text, Qt.MatchFlag.MatchExactly)
+        return str(self.itemData(index)) if index >= 0 else text
+
+    def set_value(self, value: str) -> None:
+        index = self.findData(value)
+        if index < 0:
+            if self.isEditable():
+                self.setCurrentIndex(-1)
+                self.setEditText(value)
+                return
+            self.addItem(value, value)  # something set by hand in the config file stays selectable
+            index = self.count() - 1
+        self.setCurrentIndex(index)
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:  # noqa: N802
+        event.ignore()  # scrolling the page must never change a setting
+
+
+class _Quality(QtWidgets.QStackedWidget):
+    """Megabits per second for a constant bitrate, or a quality step for the other modes; one config value."""
+
+    edited = QtCore.pyqtSignal()
+    _STEPS = [("medium", "Medium"), ("high", "High"), ("very_high", "Very high"), ("ultra", "Ultra")]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.rate = Decimal()
+        self.rate.setRange(1.0, 400.0)
+        self.rate.setDecimals(1)
+        self.rate.setSuffix(" Mbit/s")
+        self.step = Choice(self._STEPS)
+        self.addWidget(self.rate)
+        self.addWidget(self.step)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Fixed)
+        self.rate.valueChanged.connect(self.edited)
+        self.step.currentIndexChanged.connect(self.edited)
+
+    def set_mode(self, mode: str) -> None:
+        self.setCurrentIndex(0 if mode == "cbr" else 1)
+
+    def value(self) -> str:
+        return str(round(self.rate.value() * 1000)) if self.currentIndex() == 0 else self.step.value()
+
+    def set_value(self, value: str) -> None:
+        try:
+            self.rate.setValue(float(value) / 1000)
+            self.step.set_value("very_high")
+        except ValueError:
+            self.rate.setValue(20.0)
+            self.step.set_value(value)
 
 
 @dataclass
 class _Binding:
     section: str
     key: str
-    widget: QtWidgets.QWidget
-    kind: str  # toggle | spin | dspin | combo | line
+    widget: Any
+    kind: str  # toggle | spin | dspin | choice | line
     fallback: str = ""
 
 
@@ -69,9 +147,14 @@ class SettingsPage(QtWidgets.QWidget):
     notify = QtCore.pyqtSignal(str, str)  # message, kind
     dirty_changed = QtCore.pyqtSignal(bool)
     cleanup_requested = QtCore.pyqtSignal()
+    diagnostics_requested = QtCore.pyqtSignal()
 
-    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+    #: The clips of a game, newest first. The window knows the library and sets this.
+    clips_of: Callable[[str], list[dict[str, Any]]] = staticmethod(lambda _game: [])
+
+    def __init__(self, art: GameArt, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
+        self._art = art
         self._cfg: dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
         self._bindings: list[_Binding] = []
         self._shortcut_rows: dict[str, ShortcutRow] = {}
@@ -81,27 +164,20 @@ class SettingsPage(QtWidgets.QWidget):
         self._hotkey_global = False
         self._loading = False
         self._dirty = False
+        self._games_worker: _GamesWorker | None = None
 
         root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
+        root.setContentsMargins(0, 26, 0, 0)
         root.setSpacing(0)
+        self._body = QtWidgets.QHBoxLayout()
+        self._body.setSpacing(48)
 
-        header = QtWidgets.QVBoxLayout()
-        header.setContentsMargins(34, 28, 34, 14)
-        header.setSpacing(3)
+        side = QtWidgets.QVBoxLayout()
+        side.setSpacing(2)
         title = QtWidgets.QLabel("Settings")
         title.setObjectName("pageTitle")
-        subtitle = QtWidgets.QLabel("Tune capture, auto-clipping and hotkeys. Changes apply when you save.")
-        subtitle.setObjectName("pageSubtitle")
-        header.addWidget(title)
-        header.addWidget(subtitle)
-        root.addLayout(header)
-
-        body = QtWidgets.QHBoxLayout()
-        body.setContentsMargins(34, 4, 0, 0)
-        body.setSpacing(22)
-        nav = QtWidgets.QVBoxLayout()
-        nav.setSpacing(4)
+        side.addWidget(title)
+        side.addSpacing(18)
         self._nav_group = QtWidgets.QButtonGroup(self)
         self._nav_group.setExclusive(True)
         self._stack = QtWidgets.QStackedWidget()
@@ -113,71 +189,99 @@ class SettingsPage(QtWidgets.QWidget):
             "overlay": self._build_overlay,
             "shortcuts": self._build_shortcuts,
         }
-        for index, (key, label, glyph) in enumerate(_SECTIONS):
+        for index, (key, label) in enumerate(_SECTIONS):
             button = QtWidgets.QPushButton(label)
             button.setObjectName("navButton")
             button.setCheckable(True)
-            button.setIcon(icons.icon(glyph, "#a3a3b0", 18, "#ffffff"))
-            button.setIconSize(QtCore.QSize(18, 18))
             button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.setFixedWidth(176)
+            button.setFixedWidth(190)
             self._nav_group.addButton(button, index)
-            nav.addWidget(button)
+            side.addWidget(button)
             self._stack.addWidget(builders[key]())
-        nav.addStretch()
+        side.addStretch()
+        about = QtWidgets.QLabel(f"Clipz {__version__}")
+        about.setObjectName("settingHint")
+        diagnostics = QtWidgets.QPushButton("Diagnostics")
+        diagnostics.setObjectName("textLink")
+        diagnostics.setCursor(Qt.CursorShape.PointingHandCursor)
+        diagnostics.clicked.connect(self.diagnostics_requested)
+        side.addWidget(diagnostics, 0, Qt.AlignmentFlag.AlignLeft)
+        side.addWidget(about)
+        side.addSpacing(24)
         self._nav_group.idClicked.connect(self._stack.setCurrentIndex)
-        first = self._nav_group.button(0)
-        if first:
-            first.setChecked(True)
-        body.addLayout(nav)
-        body.addWidget(self._stack, 1)
-        root.addLayout(body, 1)
+        self._nav_group.button(0).setChecked(True)
+        self._body.addLayout(side)
+        self._body.addWidget(self._stack, 1)
+        root.addLayout(self._body, 1)
 
-        footer = QtWidgets.QFrame()
-        footer.setObjectName("footerBar")
-        bar = QtWidgets.QHBoxLayout(footer)
-        bar.setContentsMargins(34, 12, 34, 12)
-        bar.setSpacing(10)
-        self.dirty_label = QtWidgets.QLabel("All changes saved")
-        self.dirty_label.setObjectName("mutedText")
-        self.revert_button = QtWidgets.QPushButton("Revert")
+        self.footer = QtWidgets.QFrame()
+        self.footer.setObjectName("footerBar")
+        self._footer_row = QtWidgets.QHBoxLayout(self.footer)
+        self._footer_row.setSpacing(10)
+        self.dirty_label = QtWidgets.QLabel("You have unsaved changes")
+        self.dirty_label.setObjectName("settingTitle")
+        self.revert_button = QtWidgets.QPushButton("Undo changes")
         self.revert_button.clicked.connect(lambda: self.load(self._cfg))
         self.save_button = QtWidgets.QPushButton("Save changes")
         self.save_button.setProperty("primary", "true")
         self.save_button.clicked.connect(self.save_requested)
-        bar.addWidget(self.dirty_label)
-        bar.addStretch()
-        bar.addWidget(self.revert_button)
-        bar.addWidget(self.save_button)
-        root.addWidget(footer)
+        self._footer_row.addWidget(self.dirty_label)
+        self._footer_row.addStretch()
+        self._footer_row.addWidget(self.revert_button)
+        self._footer_row.addWidget(self.save_button)
+        root.addWidget(self.footer)
         self._set_dirty(False)
+
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:  # noqa: N802
+        margin = edge(self.width())
+        self._body.setContentsMargins(margin, 0, 0, 0)
+        self._footer_row.setContentsMargins(margin, 12, margin, 12)
+        super().resizeEvent(event)
+
+    def show_section(self, key: str) -> None:
+        for index, (name, _label) in enumerate(_SECTIONS):
+            if name == key:
+                button = self._nav_group.button(index)
+                button.setChecked(True)
+                self._stack.setCurrentIndex(index)
+                if self.window().focusWidget() in self._nav_group.buttons():
+                    button.setFocus(QtCore.Qt.FocusReason.OtherFocusReason)  # the ring goes along
 
     # ------------------------------------------------------------------ building blocks
 
-    def _pane(self, *cards: QtWidgets.QWidget) -> QtWidgets.QScrollArea:
+    @staticmethod
+    def _pane(*cards: QtWidgets.QWidget) -> QtWidgets.QScrollArea:
         area = QtWidgets.QScrollArea()
         area.setWidgetResizable(True)
         area.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         host = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(host)
-        layout.setContentsMargins(0, 4, 34, 26)
-        layout.setSpacing(16)
+        outer = QtWidgets.QHBoxLayout(host)
+        outer.setContentsMargins(0, 0, 40, 0)
+        column = QtWidgets.QWidget()
+        column.setMaximumWidth(820)  # a control must stay near the words it belongs to
+        layout = QtWidgets.QVBoxLayout(column)
+        layout.setContentsMargins(0, 6, 0, 40)
+        layout.setSpacing(26)
         for card in cards:
             layout.addWidget(card)
         layout.addStretch()
+        outer.addWidget(column, 100)
+        outer.addStretch(1)
         area.setWidget(host)
         return area
 
-    def _bind(self, section: str, key: str, widget: QtWidgets.QWidget, kind: str, fallback: str = "") -> None:
+    def _bind(self, section: str, key: str, widget: Any, kind: str, fallback: str = "") -> None:
         self._bindings.append(_Binding(section, key, widget, kind, fallback))
-        signal = {
-            "toggle": "toggled",
-            "spin": "valueChanged",
-            "dspin": "valueChanged",
-            "combo": "currentTextChanged",
-            "line": "textChanged",
-        }[kind]
-        getattr(widget, signal).connect(self._on_edited)
+        if kind == "toggle":
+            widget.toggled.connect(self._on_edited)
+        elif kind in {"spin", "dspin"}:
+            widget.valueChanged.connect(self._on_edited)
+        elif kind == "choice":
+            changed = widget.edited if isinstance(widget, _Quality) else widget.currentTextChanged
+            changed.connect(self._on_edited)
+        else:
+            widget.textChanged.connect(self._on_edited)
 
     def _toggle(self, section: str, key: str) -> ToggleSwitch:
         widget = ToggleSwitch()
@@ -185,29 +289,23 @@ class SettingsPage(QtWidgets.QWidget):
         return widget
 
     def _spin(self, section: str, key: str, low: int, high: int, suffix: str = "") -> QtWidgets.QSpinBox:
-        widget = QtWidgets.QSpinBox()
+        widget = Number()
         widget.setRange(low, high)
         widget.setSuffix(suffix)
-        widget.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.UpDownArrows)
-        widget.setAlignment(Qt.AlignmentFlag.AlignLeft)
         self._bind(section, key, widget, "spin")
         return widget
 
-    def _dspin(
-        self, section: str, key: str, low: float, high: float, decimals: int = 1, suffix: str = ""
-    ) -> QtWidgets.QDoubleSpinBox:
-        widget = QtWidgets.QDoubleSpinBox()
+    def _dspin(self, section: str, key: str, low: float, high: float, decimals: int = 1, suffix: str = "") -> QtWidgets.QDoubleSpinBox:
+        widget = Decimal()
         widget.setRange(low, high)
         widget.setDecimals(decimals)
         widget.setSuffix(suffix)
         self._bind(section, key, widget, "dspin")
         return widget
 
-    def _combo(self, section: str, key: str, items: list[str], editable: bool = False) -> QtWidgets.QComboBox:
-        widget = QtWidgets.QComboBox()
-        widget.addItems(items)
-        widget.setEditable(editable)
-        self._bind(section, key, widget, "combo")
+    def _choice(self, section: str, key: str, options: list[tuple[str, str]], *, editable: bool = False) -> Choice:
+        widget = Choice(options, editable=editable)
+        self._bind(section, key, widget, "choice")
         return widget
 
     def _line(self, section: str, key: str, placeholder: str = "", fallback: str = "") -> QtWidgets.QLineEdit:
@@ -217,14 +315,26 @@ class SettingsPage(QtWidgets.QWidget):
         return widget
 
     @staticmethod
-    def _path_row(line: QtWidgets.QLineEdit, browse: QtWidgets.QPushButton) -> QtWidgets.QWidget:
-        host = QtWidgets.QWidget()
-        row = QtWidgets.QHBoxLayout(host)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(8)
-        row.addWidget(line, 1)
-        row.addWidget(browse)
-        return host
+    def _wide_row(title: str, hint: str, *controls: QtWidgets.QWidget) -> QtWidgets.QWidget:
+        """A setting whose control needs the whole width, such as a folder."""
+        row = QtWidgets.QWidget()
+        column = QtWidgets.QVBoxLayout(row)
+        column.setContentsMargins(0, 13, 0, 15)
+        column.setSpacing(3)
+        name = QtWidgets.QLabel(title)
+        name.setObjectName("settingTitle")
+        words = QtWidgets.QLabel(hint)
+        words.setObjectName("settingHint")
+        words.setWordWrap(True)
+        column.addWidget(name)
+        column.addWidget(words)
+        column.addSpacing(7)
+        line = QtWidgets.QHBoxLayout()
+        line.setSpacing(8)
+        for index, control in enumerate(controls):
+            line.addWidget(control, 1 if index == 0 else 0)
+        column.addLayout(line)
+        return row
 
     def _browse_dir(self, line: QtWidgets.QLineEdit, caption: str) -> None:
         current = line.text().strip() or str(Path.home())
@@ -233,14 +343,22 @@ class SettingsPage(QtWidgets.QWidget):
         if chosen:
             line.setText(chosen)
 
-    # ------------------------------------------------------------------ panes
+    @staticmethod
+    def _note(text: str) -> QtWidgets.QLabel:
+        note = QtWidgets.QLabel(text)
+        note.setObjectName("mutedText")
+        note.setWordWrap(True)
+        return note
+
+    # ------------------------------------------------------------------ general
 
     def _build_general(self) -> QtWidgets.QWidget:
-        startup = SettingsCard("Startup & behavior", "How Clipz starts and what happens when you close it.", "power")
+        tray = "menu bar" if IS_MACOS else "system tray"
+        startup = SettingsCard("Starting and closing")
         startup.add_row(
             setting_row(
-                "Start the replay buffer when Clipz opens",
-                "Recording and auto-clipping begin automatically. No need to press Start every time.",
+                "Turn on the replay buffer when Clipz opens",
+                "Recording and auto-clipping begin by themselves, so there is always something to save.",
                 self._toggle("general", "autostart_replay"),
             )
         )
@@ -248,366 +366,377 @@ class SettingsPage(QtWidgets.QWidget):
         self.s_login.toggled.connect(self._on_edited)
         startup.add_row(
             setting_row(
-                "Launch Clipz when I log in",
-                "Starts minimized in the system tray so hotkeys and auto-clipping are always ready.",
+                "Open Clipz when I log in",
+                f"It starts quietly in the {tray}, with hotkeys and auto-clipping ready.",
                 self.s_login,
             )
         )
         startup.add_row(
             setting_row(
-                "Start minimized to the tray",
-                "Open straight into the background instead of showing the window.",
+                "Start without showing the window",
+                f"Clipz goes straight to the {tray}.",
                 self._toggle("general", "start_minimized"),
             )
         )
         startup.add_row(
             setting_row(
-                "Keep running in the tray when closed",
-                "Closing the window hides it; replay, auto-clips and hotkeys keep working. Quit from the tray menu.",
+                "Keep running when I close the window",
+                f"The replay buffer, auto-clips and hotkeys keep working. To quit, use the icon in the {tray}.",
                 self._toggle("general", "close_to_tray"),
             )
         )
-        alerts = SettingsCard("Notifications", "", "bell")
+        browsing = SettingsCard("Browsing")
+        browsing.add_row(
+            setting_row(
+                "Play previews while browsing",
+                "Clips play silently when you point at them, and the big one at the top plays by itself.",
+                self._toggle("ui", "previews"),
+            )
+        )
+        browsing.add_row(
+            setting_row(
+                "Go on to the next clip",
+                "When a clip ends, the next one from the same session starts after a few seconds.",
+                self._toggle("ui", "autoplay_next"),
+            )
+        )
+        browsing.add_row(
+            setting_row(
+                "Animations",
+                "Turn this off for a calmer window. Clipz also follows your system's own setting.",
+                self._toggle("ui", "animations"),
+            )
+        )
+        alerts = SettingsCard("Notifications")
         alerts.add_row(
             setting_row(
-                "Desktop notifications",
-                "Show a notification when a clip, screenshot or bookmark is saved.",
+                "Show desktop notifications",
+                "When a clip, screenshot or bookmark is saved.",
                 self._toggle("general", "notify"),
             )
         )
-        return self._pane(startup, alerts)
+        return self._pane(startup, browsing, alerts)
+
+    # ------------------------------------------------------------------ recording
 
     def _build_capture(self) -> QtWidgets.QWidget:
-        buffer = SettingsCard("Replay buffer", "How much gameplay Clipz keeps ready to save.", "record")
+        buffer = SettingsCard("Replay buffer", "Clipz always remembers the last moments of play, ready to be saved.")
         buffer.add_row(
             setting_row(
-                "Buffer length",
-                "Saving a clip keeps this much footage from before you pressed the hotkey.",
-                self._spin("recorder", "replay_seconds", 5, 1800, " s"),
-                control_width=140,
+                "Remember the last",
+                "This is how long a clip is when you press Save clip.",
+                self._spin("recorder", "replay_seconds", 5, 1800, " seconds"),
+                control_width=_FIELD,
             )
         )
-        if not IS_WINDOWS:
+        if _IS_LINUX:
             buffer.add_row(
                 setting_row(
-                    "Buffer storage",
-                    "RAM is fastest and spares your SSD. Disk allows very long buffers.",
-                    self._combo("recorder", "replay_storage", ["ram", "disk"]),
-                    control_width=140,
+                    "Keep the buffer in",
+                    "Memory is fastest and spares your drive. The disk allows very long buffers.",
+                    self._choice("recorder", "replay_storage", [("ram", "Memory"), ("disk", "Disk")]),
+                    control_width=_FIELD,
                 )
             )
         buffer.add_row(
             setting_row(
                 "Only record while a game is running",
-                "Pauses the buffer on the desktop to save GPU and power. Needs game detection (Steam/Proton or a window match).",
+                "Nothing is recorded on the desktop, which saves power. Clipz must recognise the game for this.",
                 self._toggle("recorder", "only_record_when_gaming"),
             )
         )
 
-        video = SettingsCard("Video", "Quality and what gets captured.", "video")
-        video.add_row(
-            setting_row("Frame rate", "", self._spin("recorder", "fps", 15, 240, " fps"), control_width=140)
-        )
-        if not IS_WINDOWS:
-            video.add_row(
-                setting_row(
-                    "Video codec",
-                    "H.264 is the most compatible. HEVC/AV1 give smaller files on supported GPUs.",
-                    self._combo("recorder", "codec", ["h264", "hevc", "av1", "auto"]),
-                    control_width=140,
-                )
-            )
-            video.add_row(
-                setting_row(
-                    "Container",
-                    "",
-                    self._combo("recorder", "container", ["mp4", "mkv"]),
-                    control_width=140,
-                )
-            )
-            video.add_row(
-                setting_row(
-                    "Bitrate mode",
-                    "CBR is recommended for replay buffers because it keeps RAM use predictable.",
-                    self._combo("recorder", "bitrate_mode", ["cbr", "vbr", "qp"]),
-                    control_width=140,
-                )
-            )
-        video.add_row(
-            setting_row(
-                "Bitrate / quality",
-                "kbps for CBR (for example 20000), or medium · high · very_high · ultra for QP/VBR.",
-                self._line("recorder", "quality", "20000", "20000"),
-                control_width=170,
-            )
-        )
-        video.add_row(
+        picture = SettingsCard("Picture")
+        if _IS_LINUX:
+            self.s_target = self._choice("recorder", "capture_target", self._screens(), editable=True)
+            picture.add_row(setting_row("What to record", "", self.s_target, control_width=_FIELD))
+        if IS_MACOS:
+            displays = [("screen", "Main display"), ("2", "Second display"), ("3", "Third display")]
+            picture.add_row(setting_row("What to record", "", self._choice("recorder", "capture_target", displays), control_width=_FIELD))
+        picture.add_row(
             setting_row(
                 "Resolution",
-                "0x0 records at the monitor's native size. Use 1920x1080 to downscale.",
-                self._line("recorder", "resolution", "0x0", "0x0"),
-                control_width=170,
+                "",
+                self._choice(
+                    "recorder",
+                    "resolution",
+                    [
+                        ("0x0", "Same as the screen"),
+                        ("1280x720", "1280 × 720"),
+                        ("1920x1080", "1920 × 1080"),
+                        ("2560x1440", "2560 × 1440"),
+                        ("3840x2160", "3840 × 2160"),
+                    ],
+                ),
+                control_width=_FIELD,
             )
         )
-        if not IS_WINDOWS:
-            video.add_row(
-                setting_row(
-                    "Capture target",
-                    "screen, focused, portal (Wayland screen-cast picker) or a monitor name such as DP-1.",
-                    self._combo("recorder", "capture_target", ["screen", "focused", "portal"], editable=True),
-                    control_width=170,
-                )
+        picture.add_row(
+            setting_row(
+                "Frames per second", "", self._spin("recorder", "fps", 15, 240, " fps"), control_width=_FIELD
             )
-        video.add_row(
-            setting_row("Capture mouse cursor", "", self._toggle("recorder", "capture_cursor"))
         )
+        self.s_quality = _Quality()
+        self._bind("recorder", "quality", self.s_quality, "choice")
+        picture.add_row(
+            setting_row(
+                "Quality",
+                "Higher looks better and makes bigger files. 20 Mbit/s suits 1080p at 60 fps.",
+                self.s_quality,
+                control_width=_FIELD,
+            )
+        )
+        picture.add_row(setting_row("Record the mouse pointer", "", self._toggle("recorder", "capture_cursor")))
 
-        audio = SettingsCard("Audio", "Each source is saved as its own track so you can mute or mix it later.", "mic")
+        sound = SettingsCard("Sound", "Each source is saved as its own track, so you can remove your voice later.")
         self.s_audio_system = ToggleSwitch()
         self.s_audio_system.toggled.connect(self._on_edited)
         self.s_audio_mic = ToggleSwitch()
         self.s_audio_mic.toggled.connect(self._on_edited)
-        audio.add_row(setting_row("Game & system audio", "Everything you hear.", self.s_audio_system))
-        audio.add_row(setting_row("Microphone", "Your voice on a separate track.", self.s_audio_mic))
-        audio.add_row(
-            setting_row(
-                "Audio codec",
-                "",
-                self._combo("recorder", "audio_codec", ["aac", "opus"]),
-                control_width=140,
-            )
-        )
-        audio.add_row(
-            setting_row(
-                "Audio bitrate",
-                "",
-                self._spin("recorder", "audio_bitrate_kbps", 32, 512, " kbps"),
-                control_width=140,
-            )
-        )
-        note = QtWidgets.QLabel("Restart of the replay buffer is automatic when you save capture changes.")
-        note.setObjectName("mutedText")
-        if IS_WINDOWS:
-            return self._pane(buffer, video, self._windows_capture_card(), audio, note)
-        return self._pane(buffer, video, audio, note)
+        sound.add_row(setting_row("Game sound", "Everything you hear.", self.s_audio_system))
+        sound.add_row(setting_row("Microphone", "Your voice, on a separate track.", self.s_audio_mic))
+        for row in self._sound_device_rows():
+            sound.add_row(row)
 
-    def _windows_capture_card(self) -> SettingsCard:
-        card = SettingsCard(
-            "Windows capture",
-            "How the screen and sound are captured. The defaults work for most PCs.",
-            "monitor",
+        note = self._note("When you save changes here, the replay buffer restarts by itself to use them.")
+        return self._pane(buffer, picture, sound, self._encoding_card(), note)
+
+    @staticmethod
+    def _screens() -> list[tuple[str, str]]:
+        options = [("screen", "The first screen")]
+        for screen in QtGui.QGuiApplication.screens():
+            size = screen.size() * screen.devicePixelRatio()
+            options.append((screen.name(), f"{screen.name()} ({size.width()} × {size.height()})"))
+        return [*options, ("portal", "Ask me what to share"), ("focused", "The window in front (X11)")]
+
+    def _encoding_card(self) -> SettingsCard:
+        card = SettingsCard("Files and encoding", "The defaults play everywhere. Change them only if you need to.")
+        if _IS_LINUX:
+            card.add_row(
+                setting_row(
+                    "Video format",
+                    "HEVC and AV1 make smaller files if your graphics card and player support them.",
+                    self._choice(
+                        "recorder",
+                        "codec",
+                        [("h264", "H.264"), ("hevc", "HEVC"), ("av1", "AV1"), ("auto", "Choose for me")],
+                    ),
+                    control_width=_FIELD,
+                )
+            )
+            card.add_row(
+                setting_row(
+                    "File type",
+                    "",
+                    self._choice("recorder", "container", [("mp4", "MP4"), ("mkv", "MKV")]),
+                    control_width=_FIELD,
+                )
+            )
+            self.s_bitrate_mode = self._choice(
+                "recorder",
+                "bitrate_mode",
+                [("cbr", "Constant bitrate"), ("vbr", "Variable bitrate"), ("qp", "Constant quality")],
+            )
+            self.s_bitrate_mode.currentIndexChanged.connect(
+                lambda _index: self.s_quality.set_mode(self.s_bitrate_mode.value())
+            )
+            card.add_row(
+                setting_row(
+                    "Quality is set by",
+                    "A constant bitrate keeps the memory the buffer needs predictable.",
+                    self.s_bitrate_mode,
+                    control_width=_FIELD,
+                )
+            )
+        if IS_WINDOWS:
+            card.add_row(
+                setting_row(
+                    "Screen capture",
+                    "The fast way uses your graphics card. Try the compatible one if clips come out black.",
+                    self._choice(
+                        "recorder",
+                        "capture_method",
+                        [("auto", "Choose for me"), ("ddagrab", "Fast"), ("gdigrab", "Compatible")],
+                    ),
+                    control_width=_FIELD,
+                )
+            )
+        card.add_row(
+            setting_row(
+                "Sound format",
+                "",
+                self._choice("recorder", "audio_codec", [("aac", "AAC"), ("opus", "Opus")]),
+                control_width=_FIELD,
+            )
         )
         card.add_row(
             setting_row(
-                "Screen capture method",
-                "ddagrab is fastest (uses the GPU). gdigrab is the compatible fallback. Auto picks the best that works.",
-                self._combo("recorder", "capture_method", ["auto", "ddagrab", "gdigrab"]),
-                control_width=160,
+                "Sound quality",
+                "",
+                self._spin("recorder", "audio_bitrate_kbps", 32, 512, " kbit/s"),
+                control_width=_FIELD,
             )
         )
-        self.s_win_system_audio = self._combo("recorder", "windows_system_audio", ["auto", "none"], editable=True)
-        self.s_win_mic = self._combo("recorder", "windows_mic_device", [""], editable=True)
-        card.add_row(
-            setting_row(
-                "Game & system audio device",
-                "A loopback device such as Stereo Mix or virtual-audio-capturer. Auto finds one if it exists.",
-                self.s_win_system_audio,
-                control_width=260,
-            )
-        )
-        card.add_row(
-            setting_row(
-                "Microphone device",
-                "Leave empty to record without a microphone track.",
-                self.s_win_mic,
-                control_width=260,
-            )
-        )
-        detect = QtWidgets.QPushButton("Detect audio devices")
-        detect.clicked.connect(self._detect_audio_devices)
-        card.add_row(setting_row("Audio devices", "Fills the two lists above with what Windows reports.", detect))
         return card
 
-    def _detect_audio_devices(self) -> None:
-        from ..ffbuffer import list_dshow_audio_devices
+    def _sound_device_rows(self) -> list[QtWidgets.QWidget]:
+        if IS_MACOS:
+            return self._mac_sound_rows()
+        if not IS_WINDOWS:
+            return []
+        self.s_win_system_audio = self._choice(
+            "recorder", "windows_system_audio", [("auto", "Find it for me"), ("none", "None")], editable=True
+        )
+        self.s_win_mic = self._choice("recorder", "windows_mic_device", [("", "None")], editable=True)
+        detect = QtWidgets.QPushButton("Look for devices")
+        detect.clicked.connect(self._detect_audio_devices)
+        return [
+            setting_row(
+                "Where game sound comes from",
+                "Windows needs a loopback device such as Stereo Mix or virtual-audio-capturer.",
+                self.s_win_system_audio,
+                control_width=260,
+            ),
+            setting_row("Which microphone", "", self.s_win_mic, control_width=260),
+            setting_row("Sound devices", "Fills the two lists above with what Windows reports.", detect),
+        ]
 
-        devices = list_dshow_audio_devices()
+    def _mac_sound_rows(self) -> list[QtWidgets.QWidget]:
+        self.s_mac_mic = self._choice("recorder", "mac_mic_device", [_MAC_MIC], editable=True)
+        detect = QtWidgets.QPushButton("Look for microphones")
+        detect.clicked.connect(self._detect_audio_devices)
+        return [
+            setting_row("Which microphone", "", self.s_mac_mic, control_width=260),
+            setting_row("Other microphones", "Fills the list above with what macOS reports.", detect),
+        ]
+
+    def _detect_audio_devices(self) -> None:
+        from ..ffbuffer import list_avfoundation_audio_devices, list_dshow_audio_devices
+
+        devices = list_avfoundation_audio_devices() if IS_MACOS else list_dshow_audio_devices()
         if not devices:
-            self.notify.emit("No DirectShow audio devices found. Is ffmpeg available?", "error")
+            self.notify.emit("Your system reported no sound devices that can be recorded.", "error")
             return
-        for combo, extras in ((self.s_win_system_audio, ["auto", "none"]), (self.s_win_mic, [""])):
-            current = combo.currentText()
-            combo.blockSignals(True)
-            combo.clear()
-            combo.addItems([*extras, *devices])
-            combo.setCurrentText(current)
-            combo.blockSignals(False)
-        self.notify.emit(f"Found {len(devices)} audio device{'s' if len(devices) != 1 else ''}.", "success")
+        found = [(name, name) for name in devices]
+        if IS_MACOS:
+            boxes = [(self.s_mac_mic, [_MAC_MIC])]
+        else:
+            boxes = [
+                (self.s_win_system_audio, [("auto", "Find it for me"), ("none", "None")]),
+                (self.s_win_mic, [("", "None")]),
+            ]
+        for box, fixed in boxes:
+            current = box.value()
+            box.blockSignals(True)
+            box.set_options([*fixed, *found])
+            box.set_value(current)
+            box.blockSignals(False)
+        self.notify.emit(f"Found {len(devices)} sound device{'s' if len(devices) != 1 else ''}.", "success")
+
+    # ------------------------------------------------------------------ library
 
     def _build_library(self) -> QtWidgets.QWidget:
-        files = SettingsCard("Clip library", "Where clips live and how they are organized.", "folder")
-        self.s_clips_dir = self._line("general", "clips_dir", "~/Videos/Clipz", "~/Videos/Clipz")
-        browse = QtWidgets.QPushButton("Browse…")
-        browse.clicked.connect(lambda: self._browse_dir(self.s_clips_dir, "Choose your clips folder"))
-        row = setting_row("Clips folder", "Saved clips are moved here and indexed in the library.")
-        row.layout().addWidget(self._path_row(self.s_clips_dir, browse))
-        row.layout().itemAt(1).widget().setFixedWidth(380)
-        files.add_row(row)
+        files = SettingsCard("Where clips are saved")
+        default = str(DEFAULT_CONFIG["general"]["clips_dir"])
+        self.s_clips_dir = self._line("general", "clips_dir", default, default)
+        browse = QtWidgets.QPushButton("Choose folder")
+        browse.clicked.connect(lambda: self._browse_dir(self.s_clips_dir, "Choose where clips are saved"))
+        files.add_row(self._wide_row("Clips folder", "New clips go here. Clips you already have stay where they are.", self.s_clips_dir, browse))
         files.add_row(
             setting_row(
-                "Sort clips into game folders",
-                "For example Videos/Clipz/Counter-Strike_2/…",
+                "Give every game its own folder",
+                "For example Clipz/Counter-Strike_2.",
                 self._toggle("general", "organize_by_game"),
             )
         )
-        storage = SettingsCard("Storage", "Keep the library from filling your disk.", "drive")
+        storage = SettingsCard("Storage")
         storage.add_row(
             setting_row(
-                "Storage limit",
-                "Clipz can remove your oldest clips once the library passes this size.",
-                self._dspin("general", "max_storage_gb", 1.0, 2000.0, 1, " GB"),
-                control_width=140,
+                "Use at most",
+                "",
+                self._dspin("general", "max_storage_gb", 1.0, 2000.0, 0, " GB"),
+                control_width=_FIELD,
             )
         )
         storage.add_row(
             setting_row(
-                "Delete oldest clips automatically",
-                "Favorites are never removed.",
+                "Delete the oldest clips when it is full",
+                "Favorites are always kept.",
                 self._toggle("general", "auto_cleanup"),
             )
         )
-        cleanup = QtWidgets.QPushButton("Run cleanup now")
+        cleanup = QtWidgets.QPushButton("Clean up now")
         cleanup.clicked.connect(self.cleanup_requested)
         storage.add_row(
             setting_row(
-                "Clean up now",
-                "Removes the oldest non-favorite clips until the library fits under the limit (uses the saved limit).",
+                "Make room now",
+                "Deletes the oldest clips until everything fits. Favorites stay.",
                 cleanup,
             )
         )
         return self._pane(files, storage)
 
+    # ------------------------------------------------------------------ auto-clipping
+
     def _build_autoclip(self) -> QtWidgets.QWidget:
         engine = SettingsCard(
-            "Auto-clip engine",
-            "Saves a clip by itself when a supported game reports a highlight. The replay buffer must be running.",
-            "bolt",
+            "Auto-clipping",
+            "Clipz notices which game you play and saves a clip of the plays you choose for it. The replay buffer must be on.",
         )
+        engine.add_row(setting_row("Clip my plays", "Turns everything on this page on or off.", self._toggle("autoclip", "enabled")))
         engine.add_row(
             setting_row(
-                "Enable auto-clipping",
-                "Master switch for every source below.",
-                self._toggle("autoclip", "enabled"),
+                "Start before the play",
+                "How much of the game comes before the first play.",
+                self._spin("autoclip", "seconds_before", 2, 300, " seconds"),
+                control_width=_FIELD,
             )
         )
         engine.add_row(
             setting_row(
-                "Cooldown between clips",
-                "Ignore new highlights for this long after one is saved.",
-                self._spin("autoclip", "cooldown_seconds", 0, 3600, " s"),
-                control_width=140,
-            )
-        )
-        engine.add_row(
-            setting_row(
-                "Wait after the highlight",
-                "Lets the reaction and aftermath finish before the clip is saved.",
-                self._spin("autoclip", "post_event_delay_seconds", 0, 300, " s"),
-                control_width=140,
+                "Keep recording after it",
+                "So the clip also has what happens next. A play that follows quickly lands in the same clip.",
+                self._spin("autoclip", "post_event_delay_seconds", 0, 300, " seconds"),
+                control_width=_FIELD,
             )
         )
 
-        games = SettingsCard(
-            "Supported games",
-            "Clipz finds your games (on any drive) and sets up the config file each one needs, so you don't have to.",
-            "gamepad",
-        )
-        games.add_row(
+        self.rules = GameRules(self._art)
+        self.rules.edited.connect(self._on_edited)
+        self.rules.teach_requested.connect(self._teach)
+        self.rules.set_up_requested.connect(self._install_game)
+        self.rules.look_again_requested.connect(self.refresh_games)
+        self.rules.revealed.connect(self._reveal)
+
+        finding = SettingsCard("Finding games", "Clipz looks through your game libraries on every drive.")
+        finding.add_row(
             setting_row(
-                "Set up supported games automatically",
-                "Creates or repairs each game's config whenever Clipz runs, including after you install a new game.",
+                "Set up games by themselves",
+                "Puts the small file that some games need into their folder, also after you install a new one.",
                 self._toggle("autoclip", "auto_install_game_configs"),
             )
         )
-        self.games_host = QtWidgets.QWidget()
-        self.games_layout = QtWidgets.QVBoxLayout(self.games_host)
-        self.games_layout.setContentsMargins(0, 4, 0, 4)
-        self.games_layout.setSpacing(0)
-        self.games_layout.addWidget(self._games_placeholder("Looking for games…"))
-        games.add_row(self.games_host)
         self.s_extra_libraries = QtWidgets.QLineEdit()
-        self.s_extra_libraries.setPlaceholderText("D:\\SteamLibrary, /mnt/games/SteamLibrary")
+        self.s_extra_libraries.setPlaceholderText(
+            "D:\\SteamLibrary" if IS_WINDOWS else "/Volumes/Games/SteamLibrary" if IS_MACOS else "/mnt/games/SteamLibrary"
+        )
         self.s_extra_libraries.textChanged.connect(self._on_edited)
-        games.add_row(
-            setting_row(
-                "Extra Steam library folders",
-                "Only needed if a game isn't found. Separate several folders with commas.",
+        finding.add_row(
+            self._wide_row(
+                "More Steam library folders",
+                "Only needed if a game is missing above. Put a comma between folders.",
                 self.s_extra_libraries,
-                control_width=300,
-            )
-        )
-        rescan = QtWidgets.QPushButton("Rescan games")
-        rescan.clicked.connect(self.refresh_games)
-        games.add_row(setting_row("Rescan", "Look again after installing a game or changing folders.", rescan))
-
-        gsi = SettingsCard(
-            "Game-state integration",
-            "Counter-Strike 2 and Dota 2 report kills straight to Clipz on this computer.",
-            "gamepad",
-        )
-        gsi.add_row(
-            setting_row(
-                "Listen for game events",
-                "A tiny local listener (never leaves your machine).",
-                self._toggle("autoclip", "gsi_enabled"),
-            )
-        )
-        gsi.add_row(
-            setting_row(
-                "Listener address",
-                "",
-                self._line("autoclip", "gsi_host", "127.0.0.1", "127.0.0.1"),
-                control_width=170,
-            )
-        )
-        gsi.add_row(
-            setting_row("Listener port", "", self._spin("autoclip", "gsi_port", 1, 65535), control_width=140)
-        )
-        gsi.add_row(
-            setting_row(
-                "CS2: clip a multi-kill from",
-                "One clip per round, from 5 s before your first kill to 5 s after your last. 3 = triple kill or better.",
-                self._spin("autoclip", "gsi_min_multikill", 2, 20, " kills"),
-                control_width=140,
-            )
-        )
-        gsi.add_row(
-            setting_row(
-                "CS2: clip bomb defuses",
-                "Only when CS2 confirms you made the defuse, never a teammate's or an enemy's. Spectated players are never clipped.",
-                self._toggle("autoclip", "gsi_clip_bomb_defuse"),
-            )
-        )
-        gsi.add_row(
-            setting_row(
-                "Dota 2: clip kill streaks from",
-                "",
-                self._spin("autoclip", "gsi_dota_min_kill_streak", 1, 30, " kills"),
-                control_width=140,
             )
         )
 
-        logs = SettingsCard(
-            "Game log watchers",
-            "Clip when a line matching your rule is written to a game's log file.",
-            "film",
-        )
+        logs = SettingsCard("Game logs", "Clips when a line you choose appears in a log file, for games that write one.")
         self.watchers_list = QtWidgets.QListWidget()
-        self.watchers_list.setMinimumHeight(130)
+        self.watchers_list.setMinimumHeight(110)
         self.watchers_list.itemDoubleClicked.connect(lambda _item: self._edit_watcher())
+        self.watchers_list.itemChanged.connect(self._on_watcher_checked)
         actions = QtWidgets.QHBoxLayout()
         actions.setSpacing(8)
-        add = QtWidgets.QPushButton("Add watcher")
+        add = QtWidgets.QPushButton("Add a log")
         edit = QtWidgets.QPushButton("Edit")
         remove = QtWidgets.QPushButton("Remove")
         remove.setProperty("danger", "true")
@@ -625,104 +754,143 @@ class SettingsPage(QtWidgets.QWidget):
         wrapper_layout.addWidget(self.watchers_list)
         wrapper_layout.addLayout(actions)
         logs.add_row(wrapper)
-
-        audio = SettingsCard(
-            "Audio spike trigger",
-            "Works in any game: clips when the chosen audio source gets suddenly loud (hype reactions, big moments).",
-            "wave",
-        )
-        audio.add_row(
+        logs.add_row(
             setting_row(
-                "Enable audio spike clipping",
-                "Listens to the source below through PipeWire. Nothing is recorded or stored.",
+                "Wait between clips",
+                "A log line or a loud moment within this time of the last clip is skipped.",
+                self._spin("autoclip", "cooldown_seconds", 0, 3600, " seconds"),
+                control_width=_FIELD,
+            )
+        )
+
+        cards: list[QtWidgets.QWidget] = [engine, self.rules, finding, logs]
+        if LOUD_WORKS_HERE:
+            cards.append(self._loud_card())
+        cards.append(self._listener_card())
+        self._autoclip_pane = self._pane(*cards)
+        return self._autoclip_pane
+
+    def _loud_card(self) -> SettingsCard:
+        card = SettingsCard("Loud moments", "Clips when your microphone suddenly gets loud. You can also turn this on for single games above.")
+        card.add_row(
+            setting_row(
+                "In every game",
+                "The sound is only measured. Nothing extra is recorded.",
                 self._toggle("autoclip", "audio_spike_enabled"),
             )
         )
-        audio.add_row(
+        card.add_row(
             setting_row(
-                "Loudness threshold",
-                "Closer to 0 dBFS needs a louder spike.",
-                self._dspin("autoclip", "audio_spike_threshold_db", -120.0, 0.0, 1, " dBFS"),
-                control_width=150,
+                "How loud",
+                "The closer to 0, the louder it has to be.",
+                self._dspin("autoclip", "audio_spike_threshold_db", -120.0, 0.0, 1, " dB"),
+                control_width=_FIELD,
             )
         )
-        audio.add_row(
+        card.add_row(
             setting_row(
-                "Spike must last",
+                "For at least",
                 "",
                 self._spin("autoclip", "audio_spike_duration_ms", 50, 30000, " ms"),
-                control_width=150,
+                control_width=_FIELD,
             )
         )
-        audio.add_row(
+        card.add_row(
             setting_row(
-                "Audio source",
-                "@DEFAULT_AUDIO_SOURCE@ is your default microphone.",
-                self._line("autoclip", "audio_spike_source", "@DEFAULT_AUDIO_SOURCE@", "@DEFAULT_AUDIO_SOURCE@"),
-                control_width=240,
+                "Listen to",
+                "Type the name of another PipeWire source to use that instead.",
+                self._choice(
+                    "autoclip",
+                    "audio_spike_source",
+                    [("@DEFAULT_AUDIO_SOURCE@", "My microphone")],
+                    editable=True,
+                ),
+                control_width=260,
             )
         )
-        audio.add_row(
+        card.add_row(
             setting_row(
-                "Clip label",
-                "Used in the file name.",
+                "Name these clips",
+                "",
                 self._line("autoclip", "audio_spike_label", "AudioSpike", "AudioSpike"),
-                control_width=170,
+                control_width=_FIELD,
             )
         )
-        note = QtWidgets.QLabel(
-            "Clipz never guesses highlights from your gameplay. It needs one of these sources. "
-            "Restart of the replay buffer is automatic when you save auto-clip changes."
+        return card
+
+    def _listener_card(self) -> SettingsCard:
+        card = SettingsCard("Connection to games", "Games report highlights to this address on your own computer. Nothing leaves it.")
+        card.add_row(setting_row("Listen for games", "", self._toggle("autoclip", "gsi_enabled")))
+        card.add_row(
+            setting_row(
+                "Address", "", self._line("autoclip", "gsi_host", "127.0.0.1", "127.0.0.1"), control_width=_FIELD
+            )
         )
-        note.setObjectName("mutedText")
-        note.setWordWrap(True)
-        return self._pane(engine, games, gsi, logs, audio, note)
+        card.add_row(setting_row("Port", "", self._spin("autoclip", "gsi_port", 1, 65535), control_width=_FIELD))
+        return card
+
+    # ------------------------------------------------------------------ overlay and hotkeys
 
     def _build_overlay(self) -> QtWidgets.QWidget:
         card = SettingsCard(
-            "Game bar",
-            "A small floating panel with replay status and quick buttons. It is a normal always-on-top window, "
-            "so it may not appear over exclusive-fullscreen games.",
-            "gamepad",
+            "Overlay",
+            "Opens over your game to save, record and watch clips without leaving it. "
+            "Clipz draws it as its own window and never touches the game.",
         )
+        self.overlay_key = setting_row("Hotkey", "", QtWidgets.QPushButton("Change"))
+        self.overlay_key.findChild(QtWidgets.QPushButton).clicked.connect(lambda: self.show_section("shortcuts"))
+        card.add_row(self.overlay_key)
         card.add_row(
-            setting_row("Show the game bar when Clipz starts", "", self._toggle("overlay", "show_on_start"))
+            setting_row(
+                "Remind me of the hotkey when a game starts",
+                "",
+                self._toggle("overlay", "show_game_hint"),
+            )
         )
         card.add_row(
             setting_row(
-                "Show auto-clip detections",
-                "Pops up for a few seconds whenever a highlight is detected.",
+                "Tell me when a highlight is clipped",
+                "A short message over the game.",
                 self._toggle("overlay", "show_auto_clip_events"),
             )
         )
         card.add_row(
             setting_row(
-                "Position",
-                "Some Wayland compositors choose the position themselves.",
-                self._combo("overlay", "corner", ["top-left", "top-right", "bottom-left", "bottom-right"]),
-                control_width=160,
+                "Show messages in the",
+                "",
+                self._choice(
+                    "overlay",
+                    "corner",
+                    [
+                        ("top-left", "Top left corner"),
+                        ("top-right", "Top right corner"),
+                        ("bottom-left", "Bottom left corner"),
+                        ("bottom-right", "Bottom right corner"),
+                    ],
+                ),
+                control_width=_FIELD,
             )
         )
-        return self._pane(card)
+        note = self._note(
+            "Games in exclusive full screen can cover the overlay. Choose borderless or windowed full screen in the game."
+            if IS_WINDOWS
+            else "If a game covers the overlay, switch the game to borderless or windowed full screen."
+        )
+        return self._pane(card, note)
 
     def _build_shortcuts(self) -> QtWidgets.QWidget:
-        system = SettingsCard(
-            "System-wide hotkeys",
-            "Register the keys below with your desktop so they work while a game has focus.",
-            "keyboard",
-        )
+        system = SettingsCard("Hotkeys in games")
         self.s_global = ToggleSwitch()
         self.s_global.toggled.connect(self._on_edited)
         self.s_global.toggled.connect(lambda _on: self._refresh_shortcut_rows())
-        row = setting_row("Enable system-wide hotkeys", "", self.s_global)
+        row = setting_row("Use my hotkeys everywhere", "", self.s_global)
         self.hotkey_summary = row.hint_label  # type: ignore[attr-defined]
         system.add_row(row)
 
         keys = SettingsCard(
-            "Key bindings",
-            "Click a field and press the combination you want. Use Alt, Ctrl or Meta (or an F-key) so it can be "
-            "system-wide. Bare keys only work while Clipz is focused.",
-            "keyboard",
+            "Keys",
+            "Click a field and press the keys you want. To work in games they need Ctrl, Alt or "
+            f"{'Cmd' if IS_MACOS else 'the Windows key' if IS_WINDOWS else 'Meta'}, or must be a function key.",
         )
         defaults = DEFAULT_CONFIG["shortcuts"]
         for action, label in SHORTCUT_LABELS.items():
@@ -734,8 +902,8 @@ class SettingsPage(QtWidgets.QWidget):
             keys.add_row(shortcut_row)
         reset_row = QtWidgets.QWidget()
         reset_layout = QtWidgets.QHBoxLayout(reset_row)
-        reset_layout.setContentsMargins(0, 12, 0, 12)
-        reset = QtWidgets.QPushButton("Reset to defaults")
+        reset_layout.setContentsMargins(0, 14, 0, 12)
+        reset = QtWidgets.QPushButton("Use the standard keys")
         reset.clicked.connect(self._reset_shortcuts)
         reset_layout.addWidget(reset)
         reset_layout.addStretch()
@@ -750,9 +918,7 @@ class SettingsPage(QtWidgets.QWidget):
 
     def _set_dirty(self, dirty: bool) -> None:
         self._dirty = dirty
-        self.dirty_label.setText("You have unsaved changes" if dirty else "All changes saved")
-        self.dirty_label.setObjectName("warnText" if dirty else "mutedText")
-        repolish(self.dirty_label)
+        self.footer.setVisible(dirty)
         self.save_button.setEnabled(dirty)
         self.revert_button.setEnabled(dirty)
         self.dirty_changed.emit(dirty)
@@ -767,29 +933,24 @@ class SettingsPage(QtWidgets.QWidget):
     def _read(binding: _Binding) -> Any:
         widget = binding.widget
         if binding.kind == "toggle":
-            return widget.isChecked()  # type: ignore[attr-defined]
-        if binding.kind in {"spin", "dspin"}:
-            return widget.value()  # type: ignore[attr-defined]
-        if binding.kind == "combo":
-            return widget.currentText().strip()  # type: ignore[attr-defined]
-        return widget.text().strip() or binding.fallback  # type: ignore[attr-defined]
+            return widget.isChecked()
+        if binding.kind in {"spin", "dspin", "choice"}:
+            return widget.value()
+        return widget.text().strip() or binding.fallback
 
     @staticmethod
     def _write(binding: _Binding, value: Any) -> None:
         widget = binding.widget
         if binding.kind == "toggle":
-            widget.setChecked(bool(value))  # type: ignore[attr-defined]
+            widget.setChecked(bool(value))
         elif binding.kind == "spin":
-            widget.setValue(int(value))  # type: ignore[attr-defined]
+            widget.setValue(int(value))
         elif binding.kind == "dspin":
-            widget.setValue(float(value))  # type: ignore[attr-defined]
-        elif binding.kind == "combo":
-            text = str(value)
-            if widget.findText(text) < 0:  # type: ignore[attr-defined]
-                widget.addItem(text)  # type: ignore[attr-defined]
-            widget.setCurrentText(text)  # type: ignore[attr-defined]
+            widget.setValue(float(value))
+        elif binding.kind == "choice":
+            widget.set_value(str(value))
         else:
-            widget.setText(str(value))  # type: ignore[attr-defined]
+            widget.setText(str(value))
 
     def load(self, cfg: dict[str, Any]) -> None:
         """Populate every control from `cfg`."""
@@ -801,6 +962,7 @@ class SettingsPage(QtWidgets.QWidget):
                 if value is None:
                     value = DEFAULT_CONFIG.get(binding.section, {}).get(binding.key, "")
                 self._write(binding, value)
+            self.s_quality.set_mode(str(cfg.get("recorder", {}).get("bitrate_mode", "cbr")) if _IS_LINUX else "cbr")
             tracks = [str(t) for t in cfg.get("recorder", {}).get("audio_tracks", [])]
             self.s_audio_system.setChecked("default_output" in tracks)
             self.s_audio_mic.setChecked("default_input" in tracks)
@@ -813,6 +975,7 @@ class SettingsPage(QtWidgets.QWidget):
 
             self._watchers = copy.deepcopy(cfg.get("autoclip", {}).get("log_watchers", []))
             self._refresh_watchers()
+            self.rules.load(self._cfg)
             self.s_extra_libraries.setText(", ".join(str(p) for p in cfg.get("autoclip", {}).get("extra_steam_libraries", [])))
             self._refresh_shortcut_rows()
         finally:
@@ -834,6 +997,7 @@ class SettingsPage(QtWidgets.QWidget):
         cfg["autoclip"]["extra_steam_libraries"] = [
             part.strip() for part in self.s_extra_libraries.text().split(",") if part.strip()
         ]
+        self.rules.store(cfg)
         cfg["shortcuts"] = {
             **{action: row.sequence() for action, row in self._shortcut_rows.items()},
             "global_enabled": self.s_global.isChecked(),
@@ -852,14 +1016,14 @@ class SettingsPage(QtWidgets.QWidget):
                 continue
             if sequence in used:
                 return (
-                    "Duplicate shortcut",
-                    f"{sequence} is assigned to both “{SHORTCUT_LABELS[used[sequence]]}” and "
-                    f"“{SHORTCUT_LABELS[action]}”. Choose a unique shortcut or clear one.",
+                    "Two actions share a hotkey",
+                    f"{sequence} is set for both “{SHORTCUT_LABELS[used[sequence]]}” and "
+                    f"“{SHORTCUT_LABELS[action]}”. Change or clear one of them.",
                 )
             used[sequence] = action
         return None
 
-    # ------------------------------------------------------------------ shortcuts
+    # ------------------------------------------------------------------ hotkeys
 
     def _reset_shortcuts(self) -> None:
         defaults = DEFAULT_CONFIG["shortcuts"]
@@ -881,133 +1045,116 @@ class SettingsPage(QtWidgets.QWidget):
         enabled = self.s_global.isChecked()
         for action, row in self._shortcut_rows.items():
             sequence = row.sequence()
+            if action == "toggle_overlay" and hasattr(self, "overlay_key"):
+                self.overlay_key.hint_label.setText(  # type: ignore[attr-defined]
+                    f"{sequence} opens the overlay and goes back to the game." if sequence else "No hotkey is set."
+                )
+                self.overlay_key.hint_label.setVisible(True)  # type: ignore[attr-defined]
             if not sequence:
                 row.set_status("off", "Not set", "")
                 continue
             if action == "open_settings":
-                row.set_status("inapp", "In-app", "Works while Clipz is focused.")
+                row.set_status("inapp", "Only in Clipz", "")
                 continue
             problem = global_shortcut_problem(sequence)
             if problem:
-                row.set_status("inapp", "In-app only", problem, warn=True)
+                row.set_status("inapp", "Only in Clipz", problem, warn=True)
                 continue
             if not enabled:
-                row.set_status("inapp", "In-app", "Works while Clipz is focused. Turn on system-wide hotkeys for in-game use.")
+                row.set_status("inapp", "Only in Clipz", "")
                 continue
             state = self._hotkey_states.get(action)
             applied = self._hotkey_applied.get(action, "")
             if state is None or not self._hotkey_global or applied != sequence:
-                row.set_status("pending", "On save", "Becomes system-wide when you save.")
+                row.set_status("pending", "Works in games once you save", "")
                 continue
             warning = global_shortcut_warning(sequence)
             if state.status == "active":
-                row.set_status("active", "System-wide", warning or "", warn=bool(warning))
+                row.set_status("active", "Works in games", warning or "", warn=bool(warning))
             elif state.status == "pending":
-                row.set_status("pending", "Pending", state.detail)
+                row.set_status("pending", "Waiting", state.detail)
             elif state.status == "conflict":
-                row.set_status("conflict", "Conflict", state.detail, warn=True)
+                row.set_status("conflict", "Already used", state.detail, warn=True)
             elif state.status == "error":
-                row.set_status("error", "Unavailable", state.detail, warn=True)
+                row.set_status("error", "Not working", state.detail, warn=True)
             else:
-                row.set_status("inapp", "In-app", state.detail)
+                row.set_status("inapp", "Only in Clipz", state.detail)
 
-    # ------------------------------------------------------------------ games / watchers
-
-    _STATE_CHIPS = {
-        "installed": ("active", "Set up"),
-        "outdated": ("pending", "Needs update"),
-        "missing": ("conflict", "Not set up"),
-        "not_installed": ("inapp", "Not installed"),
-    }
-
-    @staticmethod
-    def _games_placeholder(text: str) -> QtWidgets.QLabel:
-        label = QtWidgets.QLabel(text)
-        label.setObjectName("settingHint")
-        label.setContentsMargins(0, 10, 0, 10)
-        return label
+    # ------------------------------------------------------------------ games and logs
 
     def refresh_games(self) -> None:
-        """Rescan for supported games in the background."""
-        if getattr(self, "_games_worker", None) is not None and self._games_worker.isRunning():
+        """Look for installed games in the background."""
+        if self._games_worker is not None and self._games_worker.isRunning():
             return
         self._games_worker = _GamesWorker(self.collect(), self)
-        self._games_worker.done.connect(self._show_games)
+        self._games_worker.done.connect(self.rules.set_found)
         self._games_worker.start()
 
     def shutdown(self) -> None:
-        worker = getattr(self, "_games_worker", None)
-        if worker is not None:
-            worker.wait(15000)
-
-    def _show_games(self, results: list[Any]) -> None:
-        while self.games_layout.count():
-            item = self.games_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        if not results:
-            self.games_layout.addWidget(self._games_placeholder("No supported games were found."))
-            return
-        for status in results:
-            self.games_layout.addWidget(self._game_row(status))
-
-    def _game_row(self, status: Any) -> QtWidgets.QWidget:
-        row = QtWidgets.QWidget()
-        layout = QtWidgets.QHBoxLayout(row)
-        layout.setContentsMargins(0, 10, 0, 10)
-        layout.setSpacing(16)
-        text = QtWidgets.QVBoxLayout()
-        text.setSpacing(3)
-        head = QtWidgets.QHBoxLayout()
-        head.setSpacing(10)
-        title = QtWidgets.QLabel(status.name)
-        title.setObjectName("settingTitle")
-        state, label = self._STATE_CHIPS[status.state]
-        chip = QtWidgets.QLabel(label)
-        chip.setObjectName("statusChip")
-        chip.setProperty("state", state)
-        head.addWidget(title)
-        head.addWidget(chip)
-        head.addStretch()
-        text.addLayout(head)
-        hint_text = integrations.describe_path(status.install_path) or "Install the game through Steam and Clipz will find it."
-        if status.found and status.integration.note:
-            hint_text += "\n" + status.integration.note
-        hint = QtWidgets.QLabel(hint_text)
-        hint.setObjectName("settingHint")
-        hint.setWordWrap(True)
-        hint.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        text.addWidget(hint)
-        layout.addLayout(text, 1)
-        if status.found and status.state != "installed":
-            button = QtWidgets.QPushButton("Update" if status.state == "outdated" else "Set up")
-            button.setProperty("primary", "true")
-            button.clicked.connect(lambda _c=False, st=status: self._install_game(st))
-            layout.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
-        return row
+        if self._games_worker is not None:
+            self._games_worker.wait(15000)
 
     def _install_game(self, status: Any) -> None:
         cfg = self.collect()
         try:
-            written = integrations.install(
-                status, str(cfg["autoclip"]["gsi_host"]), int(cfg["autoclip"]["gsi_port"])
-            )
+            integrations.install(status, str(cfg["autoclip"]["gsi_host"]), int(cfg["autoclip"]["gsi_port"]))
         except OSError as exc:
-            QtWidgets.QMessageBox.warning(self, f"{status.name} setup failed", str(exc))
+            QtWidgets.QMessageBox.warning(self, f"{status.name} could not be set up", str(exc))
             return
-        self.notify.emit(f"{status.name} is set up ({written.name}). {status.integration.note}", "success")
+        self.notify.emit(f"{status.name} is set up. {status.integration.note}".strip(), "success")
         self.refresh_games()
 
+    def show_game(self, game: str) -> None:
+        """The rules of one game, opened."""
+        self.show_section("autoclip")
+        self.rules.show_game(game)
+
+    def _reveal(self, row: QtWidgets.QWidget) -> None:
+        """Bring a game that was just opened into view, its name first."""
+
+        def scroll() -> None:
+            page = self._autoclip_pane.widget()
+            if page is None or not page.isAncestorOf(row):
+                return
+            bar, height = self._autoclip_pane.verticalScrollBar(), self._autoclip_pane.viewport().height()
+            top = row.mapTo(page, QtCore.QPoint(0, 0)).y()
+            if top < bar.value() or top + row.height() > bar.value() + height:
+                bar.setValue(max(0, min(top - 24, top + row.height() + 24 - height) if row.height() + 48 < height else top - 24))
+
+        QtCore.QTimer.singleShot(0, scroll)  # once the layout knows how tall the row has become
+
+    def _teach(self, game: str, cue: Any) -> None:
+        from .teach_dialog import TeachDialog
+
+        clips = [clip for clip in self.clips_of(game) if Path(str(clip["filepath"])).is_file()]
+        if not clips:
+            self.notify.emit(f"Clipz needs a clip of {game} first. Save one in which a play can be seen, then come back.", "info")
+            return
+        dialog = TeachDialog(game, clips, self, cue=cue)
+        if dialog.exec() == int(QtWidgets.QDialog.DialogCode.Accepted) and dialog.cue is not None:
+            row = self.rules.row(game)
+            if row is not None:
+                row.add_cue(dialog.cue, replaces=cue)
+        dialog.deleteLater()
+
     def _refresh_watchers(self) -> None:
+        self.watchers_list.blockSignals(True)
         self.watchers_list.clear()
         for watcher in self._watchers:
-            state = "●" if watcher.get("enabled", False) else "○"
-            name = str(watcher.get("name") or "Unnamed watcher")
-            game = str(watcher.get("game") or "Game")
             rules = len(watcher.get("rules", []))
-            item = QtWidgets.QListWidgetItem(f"{state}   {name}   ·   {game}   ·   {rules} rule{'s' if rules != 1 else ''}")
-            item.setToolTip(str(watcher.get("path") or "No log path configured"))
+            name = str(watcher.get("name") or "Unnamed log")
+            item = QtWidgets.QListWidgetItem(f"{name}, {rules} rule{'s' if rules != 1 else ''}")
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if watcher.get("enabled", False) else Qt.CheckState.Unchecked)
+            item.setToolTip(str(watcher.get("path") or "No log file is set"))
             self.watchers_list.addItem(item)
+        self.watchers_list.blockSignals(False)
+
+    def _on_watcher_checked(self, item: QtWidgets.QListWidgetItem) -> None:
+        row = self.watchers_list.row(item)
+        if 0 <= row < len(self._watchers):
+            self._watchers[row]["enabled"] = item.checkState() == Qt.CheckState.Checked
+            self._on_edited()
 
     def _selected_watcher(self) -> int | None:
         row = self.watchers_list.currentRow()
@@ -1024,7 +1171,7 @@ class SettingsPage(QtWidgets.QWidget):
     def _edit_watcher(self) -> None:
         index = self._selected_watcher()
         if index is None:
-            self.notify.emit("Select a log watcher to edit first.", "info")
+            self.notify.emit("Choose a game log from the list first.", "info")
             return
         dialog = WatcherDialog(self, self._watchers[index])
         if dialog.exec() == int(QtWidgets.QDialog.DialogCode.Accepted) and dialog.result_watcher:
@@ -1036,7 +1183,7 @@ class SettingsPage(QtWidgets.QWidget):
     def _remove_watcher(self) -> None:
         index = self._selected_watcher()
         if index is None:
-            self.notify.emit("Select a log watcher to remove first.", "info")
+            self.notify.emit("Choose a game log from the list first.", "info")
             return
         self._watchers.pop(index)
         self._refresh_watchers()

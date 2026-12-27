@@ -1,4 +1,4 @@
-"""Environment diagnostics (Linux and Windows) and hotkey guide."""
+"""Checks this computer and explains what is missing, on Linux, macOS and Windows."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from . import sysinfo
+from . import macos, sysinfo
 from .detector import detect_active_context
 from .recorder import read_recorder_pid
 
@@ -16,6 +16,8 @@ from .recorder import read_recorder_pid
 def detect_compositor() -> str:
     if sysinfo.IS_WINDOWS:
         return "Windows"
+    if sysinfo.IS_MACOS:
+        return "macOS"
     if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
         return "Hyprland"
     if os.environ.get("SWAYSOCK"):
@@ -29,12 +31,14 @@ def detect_compositor() -> str:
         return "Wayland"
     if os.environ.get("DISPLAY"):
         return "X11"
-    return "Headless / Unknown"
+    return "Unknown"
 
 
 def _os_name() -> str:
     if sysinfo.IS_WINDOWS:
         return f"Windows {platform.release()} ({platform.version()})"
+    if sysinfo.IS_MACOS:
+        return f"macOS {platform.mac_ver()[0]} ({'Apple silicon' if platform.machine() == 'arm64' else 'Intel'})"
     os_release = Path("/etc/os-release")
     if os_release.is_file():
         for raw in os_release.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -43,126 +47,165 @@ def _os_name() -> str:
     return "Unknown Linux"
 
 
-def run_doctor(cfg: dict[str, Any]) -> str:
-    """Return a clean diagnostic report for setup verification."""
-    from . import integrations
+def _recorder_lines(cfg: dict[str, Any]) -> list[str]:
     from .recorder import recorder_unavailable_reason
 
-    lines: list[str] = ["Clipz System Diagnostics", "=" * 52]
-    compositor = detect_compositor()
-    lines.append(f"OS:           {_os_name()}")
-    if not sysinfo.IS_WINDOWS:
-        lines.append(f"Session:      {os.environ.get('XDG_SESSION_TYPE', 'unknown')} ({compositor})")
-    lines.append(f"Recorder PID: {read_recorder_pid() or 'none (ffmpeg backend or not running)'}")
-
-    ctx = detect_active_context(cfg)
-    lines.append(f"Active Focus: {ctx.game_name} (source={ctx.source}, is_game={ctx.is_game})")
-
-    lines.append("")
-    lines.append("Recorder:")
+    problem = recorder_unavailable_reason(cfg)
+    if problem:
+        return [f"  NOT AVAILABLE: {problem}"]
     if sysinfo.IS_LINUX and shutil.which("gpu-screen-recorder"):
-        lines.append("  gpu-screen-recorder (GPU capture, replay buffer in RAM)")
-    elif shutil.which("ffmpeg"):
-        from .ffbuffer import capture_methods, choose_video_encoder, list_dshow_audio_devices, pick_system_audio_device
+        return ["  gpu-screen-recorder, with the replay buffer in memory"]
+    from .ffbuffer import capture_methods, choose_video_encoder
 
-        lines.append(f"  ffmpeg segment buffer  ·  capture: {', '.join(capture_methods(cfg))}  ·  encoder: {choose_video_encoder()}")
-        if sysinfo.IS_WINDOWS:
-            devices = list_dshow_audio_devices()
-            loopback = pick_system_audio_device(devices)
-            lines.append(f"  Audio devices found: {', '.join(devices) if devices else 'none'}")
-            lines.append(
-                f"  System-audio capture: {loopback or 'NOT AVAILABLE (enable Stereo Mix or install virtual-audio-capturer, then pick it in Settings → Capture)'}"
-            )
+    methods = capture_methods(cfg)
+    lines = [f"  ffmpeg, capturing with {' or '.join(methods)}"]
+    if methods[0] != "screencapturekit":
+        lines.append(f"  Video encoder: {choose_video_encoder()}")
+    return lines
+
+
+def _windows_sound_lines() -> list[str]:
+    from .ffbuffer import list_dshow_audio_devices, pick_system_audio_device
+
+    devices = list_dshow_audio_devices()
+    loopback = pick_system_audio_device(devices)
+    missing = "NOT AVAILABLE. Enable Stereo Mix or install virtual-audio-capturer, then pick it in Settings under Recording"
+    return [
+        f"  Audio devices: {', '.join(devices) if devices else 'none'}",
+        f"  System audio: {loopback or missing}",
+    ]
+
+
+def _mac_lines(cfg: dict[str, Any]) -> list[str]:
+    from .ffbuffer import capture_methods, list_avfoundation_audio_devices, pick_system_audio_device
+
+    allowed = macos.screen_allowed()
+    lines = [f"  Screen recording: {'allowed' if allowed else 'NOT ALLOWED. ' + macos.permission_help('screen')}"]
+    microphone = macos.microphone_state()
+    if microphone == "allowed":
+        lines.append("  Microphone: allowed")
+    elif microphone == "undecided":
+        lines.append("  Microphone: macOS asks when Clipz first uses it")
     else:
-        lines.append(f"  NO RECORDER: {recorder_unavailable_reason(cfg)}")
-
+        lines.append(f"  Microphone: NOT ALLOWED. {macos.permission_help('microphone')}")
     lines.append("")
-    lines.append("Supported games:")
+    lines.append("Displays and sound:")
+    for display in macos.displays():
+        main = ", the main one" if display["main"] else ""
+        lines.append(f"  Display {display['number']}: {display['width']} x {display['height']}{main}")
+    if capture_methods(cfg)[0] == "screencapturekit":
+        lines.append("  System audio: recorded directly")
+        names = macos.microphones()
+    else:
+        names = list_avfoundation_audio_devices()
+        loopback = pick_system_audio_device(names)
+        advice = "NOT AVAILABLE. Use the Clipz app, which records it directly, or install a loopback device such as BlackHole"
+        lines.append(f"  System audio: {'through ' + loopback if loopback else advice}")
+    lines.append(f"  Microphones: {', '.join(names) if names else 'none'}")
+    return lines
+
+
+def _dependencies() -> list[tuple[str, bool, str]]:
+    """(program, whether Clipz needs it, how to get it or what it is for)."""
+    if not sysinfo.IS_LINUX:
+        hint = sysinfo.ffmpeg_install_hint()
+        extra = [(macos.HELPER, False, "part of the Clipz app: captures the screen together with its sound")] if sysinfo.IS_MACOS else []
+        return [("ffmpeg", True, hint), ("ffprobe", True, hint), *extra]
+    return [
+        ("gpu-screen-recorder", False, "sudo pacman -S gpu-screen-recorder, the best recorder on Linux"),
+        ("ffmpeg", True, "sudo pacman -S ffmpeg"),
+        ("ffprobe", True, "sudo pacman -S ffmpeg"),
+        ("notify-send", False, "sudo pacman -S libnotify"),
+        ("pw-record", False, "sudo pacman -S pipewire"),
+        ("hyprctl", False, "finds the active window on Hyprland"),
+        ("kdotool", False, "finds the active window on KDE Plasma"),
+        ("xdotool", False, "finds the active window on X11"),
+    ]
+
+
+def _hotkey_lines(cfg: dict[str, Any], compositor: str) -> list[str]:
+    in_app = "  Open Clipz, go to Settings, then Hotkeys, and switch on hotkeys that work in games."
+    if sysinfo.IS_WINDOWS:
+        return [
+            in_app,
+            "  Clipz registers the keys with Windows, so keep it running in the tray.",
+            "  Keys that another program already uses are reported there.",
+        ]
+    if sysinfo.IS_MACOS:
+        return [
+            in_app,
+            "  Clipz registers the keys with macOS, so keep it running in the menu bar. No permission is needed.",
+            "  Keys that macOS or another app already uses are reported there.",
+        ]
+    keys = {action: str(key) for action, key in cfg.get("shortcuts", {}).items()}
+    commands = [
+        ("save_clip", "Save clip", "clipz save"),
+        ("save_30s", "Save the last 30 seconds", "clipz save --seconds 30"),
+        ("toggle_recording", "Start or stop recording", "clipz record-toggle"),
+        ("bookmark", "Add a bookmark", "clipz bookmark"),
+        ("screenshot", "Take a screenshot", "clipz screenshot"),
+    ]
+    if compositor == "Hyprland":
+        lines = ["  Add to ~/.config/hypr/hyprland.conf:"]
+        return lines + [f"    bind = {_hyprland_key(keys.get(action, ''))}, exec, {command}" for action, _, command in commands]
+    if compositor == "Sway":
+        lines = ["  Add to ~/.config/sway/config:"]
+        return lines + [f"    bindsym {_sway_key(keys.get(action, ''))} exec {command}" for action, _, command in commands]
+    lines = [in_app, "  Or bind these commands yourself in the keyboard settings of your desktop:"]
+    return lines + [f"    {label + ' (' + keys.get(action, '') + '):':<44} {command}" for action, label, command in commands]
+
+
+def _split_key(sequence: str) -> tuple[list[str], str]:
+    *modifiers, key = [part for part in sequence.split("+") if part] or [""]
+    return modifiers, key
+
+
+def _hyprland_key(sequence: str) -> str:
+    modifiers, key = _split_key(sequence)
+    names = {"Ctrl": "CTRL", "Alt": "ALT", "Shift": "SHIFT", "Meta": "SUPER"}
+    return f"{' '.join(names.get(name, name.upper()) for name in modifiers)}, {key}"
+
+
+def _sway_key(sequence: str) -> str:
+    modifiers, key = _split_key(sequence)
+    names = {"Ctrl": "Ctrl", "Alt": "Mod1", "Shift": "Shift", "Meta": "Mod4"}
+    return "+".join([*(names.get(name, name) for name in modifiers), key])
+
+
+def run_doctor(cfg: dict[str, Any]) -> str:
+    """A plain report of what Clipz found on this computer."""
+    from . import integrations
+
+    compositor = detect_compositor()
+    lines = ["Clipz report", "=" * 52, f"System:       {_os_name()}"]
+    if sysinfo.IS_LINUX:
+        lines.append(f"Session:      {os.environ.get('XDG_SESSION_TYPE', 'unknown')} ({compositor})")
+        lines.append(f"Recorder PID: {read_recorder_pid() or 'not running'}")
+    context = detect_active_context(cfg)
+    lines.append(f"Playing now:  {context.game_name if context.is_game else 'no game'}")
+
+    lines += ["", "Recorder:", *_recorder_lines(cfg)]
+    if sysinfo.IS_WINDOWS and shutil.which("ffmpeg"):
+        lines += _windows_sound_lines()
+    if sysinfo.IS_MACOS:
+        lines += _mac_lines(cfg)
+
+    lines += ["", "Supported games:"]
     for status in integrations.detect(cfg):
         where = f"  {status.install_path}" if status.install_path else ""
         lines.append(f"  - {status.name:<20} {integrations.STATE_LABELS[status.state]:<14}{where}")
-    lines.append("")
-    lines.append("Dependencies:")
 
-    if sysinfo.IS_WINDOWS:
-        deps = [
-            ("ffmpeg", True, "bundled with Clipz, or: winget install Gyan.FFmpeg"),
-            ("ffprobe", True, "bundled with Clipz, or: winget install Gyan.FFmpeg"),
-        ]
-    else:
-        deps = [
-            ("gpu-screen-recorder", False, "sudo pacman -S gpu-screen-recorder (recommended on Linux)"),
-            ("ffmpeg", True, "sudo pacman -S ffmpeg"),
-            ("ffprobe", True, "sudo pacman -S ffmpeg"),
-            ("notify-send", False, "sudo pacman -S libnotify"),
-            ("pw-record", False, "sudo pacman -S pipewire"),
-            ("hyprctl", False, "Hyprland active window detection"),
-            ("kdotool", False, "KDE Plasma Wayland active window detection (AUR/extra)"),
-            ("xdotool", False, "X11 active window detection"),
-        ]
-    missing_req: list[str] = []
-    for binary, required, hint in deps:
+    lines += ["", "Programs:"]
+    missing: list[str] = []
+    for binary, required, hint in _dependencies():
         found = shutil.which(binary)
-        status = "OK" if found else ("MISSING [REQUIRED]" if required else "optional")
-        lines.append(f"  - {binary:<22} {status:<18} ({hint})")
+        state = "found" if found else ("MISSING" if required else "optional")
+        lines.append(f"  - {binary:<22} {state:<10} {found or hint}")
         if required and not found:
-            missing_req.append(binary)
+            missing.append(binary)
 
-    lines.append("")
-    lines.append("Recommended Global Hotkey Bindings:")
-    if sysinfo.IS_WINDOWS:
-        lines.extend(
-            [
-                "  Open Clipz → Settings → Shortcuts → enable system-wide hotkeys.",
-                "  Clipz registers the keys with Windows (keep it running in the tray).",
-                "  Keys already used by another program are reported as conflicts.",
-            ]
-        )
-    elif compositor == "Hyprland":
-        lines.extend(
-            [
-                "  Add to ~/.config/hypr/hyprland.conf:",
-                "    bind = ALT, F10, exec, clipz save",
-                "    bind = ALT, F9,  exec, clipz record-toggle",
-                "    bind = ALT, F8,  exec, clipz bookmark",
-                "    bind = ALT, F7,  exec, clipz screenshot",
-            ]
-        )
-    elif compositor == "Sway":
-        lines.extend(
-            [
-                "  Add to ~/.config/sway/config:",
-                "    bindsym Mod1+F10 exec clipz save",
-                "    bindsym Mod1+F9  exec clipz record-toggle",
-                "    bindsym Mod1+F8  exec clipz bookmark",
-            ]
-        )
-    else:
-        if compositor == "KDE Plasma":
-            lines.extend(
-                [
-                    "  Easiest: open the Clipz app → Settings → Shortcuts → enable system-wide hotkeys.",
-                    "  Clipz assigns the keys in KDE for you (keep the app running in the tray).",
-                    "  Or, without the app, add these in System Settings → Shortcuts → Add Command:",
-                ]
-            )
-        else:
-            lines.append("  Bind these commands in your desktop's keyboard shortcut settings:")
-        lines.extend(
-            [
-                "    Save Clip (Alt+F10):      clipz save",
-                "    Save Last 30s (Alt+F11):  clipz save --seconds 30",
-                "    Toggle Rec (Alt+F9):      clipz record-toggle",
-                "    Bookmark (Alt+F8):        clipz bookmark",
-                "    Screenshot (Alt+F7):      clipz screenshot",
-            ]
-        )
-
-    if missing_req:
-        lines.append("")
-        lines.append("Quick Fix:")
-        lines.append(
-            "  winget install Gyan.FFmpeg" if sysinfo.IS_WINDOWS else "  sudo pacman -S --needed gpu-screen-recorder ffmpeg libnotify"
-        )
-
+    lines += ["", "Hotkeys:", *_hotkey_lines(cfg, compositor)]
+    if missing:
+        packages = "sudo pacman -S --needed gpu-screen-recorder ffmpeg libnotify"
+        lines += ["", "To fix this:", f"  {packages if sysinfo.IS_LINUX else sysinfo.ffmpeg_install_hint()}"]
     return "\n".join(lines)

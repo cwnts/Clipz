@@ -1,14 +1,15 @@
-"""Optional 'launch Clipz when I log in' support: an XDG autostart entry (Linux) or a Run registry value (Windows)."""
+"""Starts Clipz when you log in, if you want: an XDG autostart entry, a macOS LaunchAgent or a Windows Run value."""
 
 from __future__ import annotations
 
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from . import sysinfo
+from . import macos, sysinfo
 
 _RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 _RUN_VALUE = "Clipz"
@@ -17,6 +18,8 @@ _NEEDS_QUOTING = set(" \t\n\"'\\><~|&;$*?#()`")
 
 
 def autostart_path() -> Path:
+    if sysinfo.IS_MACOS:
+        return Path.home() / "Library" / "LaunchAgents" / f"{macos.BUNDLE_ID}.plist"
     xdg = os.environ.get("XDG_CONFIG_HOME")
     base = Path(xdg) if xdg else Path.home() / ".config"
     return base / "autostart" / "clipz.desktop"
@@ -32,6 +35,8 @@ def _exec_quote(arg: str) -> str:
 
 def launch_command() -> list[str]:
     """Command that starts *this* installation of the app minimized to the tray."""
+    if appimage := sysinfo.appimage_path():
+        return [appimage, "--background"]
     if sysinfo.is_frozen():
         return [sys.executable, "--background"]
     root = Path(__file__).resolve().parent.parent
@@ -42,6 +47,19 @@ def launch_command() -> list[str]:
     if installed:
         return [installed, "--background"]
     return [sys.executable, "-m", "clipz", "app", "--background"]
+
+
+def launch_agent() -> dict[str, object]:
+    """What macOS reads at login. The file alone is enough, and unloading the job would end the app that is running."""
+    return {
+        "Label": macos.BUNDLE_ID,
+        "ProgramArguments": launch_command(),
+        "RunAtLoad": True,
+        "ProcessType": "Interactive",  # or macOS throttles it like a background job
+        "LimitLoadToSessionType": "Aqua",
+        "AbandonProcessGroup": True,  # the recorder may outlive the window
+        "AssociatedBundleIdentifiers": [macos.BUNDLE_ID],  # so that System Settings lists it as Clipz
+    }
 
 
 def _windows_command() -> str:
@@ -79,6 +97,9 @@ def set_enabled(enabled: bool) -> None:
         path.unlink(missing_ok=True)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
+    if sysinfo.IS_MACOS:
+        path.write_bytes(plistlib.dumps(launch_agent()))
+        return
     command = " ".join(_exec_quote(part) for part in launch_command())
     path.write_text(
         "[Desktop Entry]\n"

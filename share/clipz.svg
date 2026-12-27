@@ -1,17 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <defs>
-    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#18181f"/>
-      <stop offset="100%" stop-color="#09090b"/>
-    </linearGradient>
-    <linearGradient id="redGrad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#ef4444"/>
-      <stop offset="55%" stop-color="#b91c1c"/>
-      <stop offset="100%" stop-color="#7f1d1d"/>
-    </linearGradient>
-  </defs>
-  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#bgGrad)" stroke="#7f1d1d" stroke-width="4"/>
-  <circle cx="64" cy="64" r="38" fill="none" stroke="url(#redGrad)" stroke-width="7"/>
-  <polygon points="55,46 86,64 55,82" fill="#f3f4f6"/>
-  <circle cx="96" cy="30" r="8" fill="#ef4444"/>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="#141518" stroke="#2c2e34" stroke-width="2"/>
+  <g transform="translate(22.2 17.3) scale(0.365)">
+    <polygon points="30,68 122.26,78.38 60,117 60,85.35" fill="#d50a17"/>
+    <polygon points="30,10 154.5,82.01 30,68" fill="#ff2430"/>
+    <polygon points="30,68 60,85.35 60,117 30,99.65" fill="#ffffff"/>
+    <polygon points="30,188 122.26,177.62 60,139 60,170.65" fill="#d50a17"/>
+    <polygon points="30,246 154.5,173.99 30,188" fill="#ff2430"/>
+    <polygon points="30,188 60,170.65 60,139 30,156.35" fill="#ffffff"/>
+    <polygon points="78.5,128 154.5,82.01 154.5,173.99" fill="#ffffff"/>
+    <polygon points="154.5,82.01 189,154.03 154.5,173.99" fill="#d50a17"/>
+    <polygon points="154.5,82.01 234,128 189,154.03" fill="#ff2430"/>
+  </g>
 </svg>

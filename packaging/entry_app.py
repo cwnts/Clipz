@@ -1,4 +1,4 @@
-"""PyInstaller entry point for the Clipz desktop app (Clipz.exe, no console window)."""
+"""Starts the desktop app in the packaged builds (Clipz.exe, Clipz.app, the AppImage)."""
 
 import sys
 

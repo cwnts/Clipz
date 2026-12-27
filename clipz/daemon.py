@@ -2,7 +2,7 @@
 
 The daemon (`clipz daemon`) owns the replay buffer and the auto-clip engine. The desktop app and
 CLI talk to it through the files here, so they never have to guess whether it is really running.
-Works on Linux and Windows (a stop-request file stands in for signals, which Windows lacks).
+Works on Linux, macOS and Windows (a stop-request file stands in for signals, which Windows lacks).
 """
 
 from __future__ import annotations
@@ -101,7 +101,7 @@ def _is_daemon_process(pid: int) -> bool:
     argv = sysinfo.process_argv(pid)
     if argv is None:
         return False
-    return "daemon" in argv and any(Path(arg).name.startswith("clipz") for arg in argv)
+    return "daemon" in argv and any(Path(arg).name.lower().startswith("clipz") for arg in argv)
 
 
 def read_daemon_pid() -> int | None:
@@ -167,6 +167,8 @@ def service_is_active() -> bool:
 
 def daemon_command() -> list[str]:
     """Command line that starts this very installation's daemon (never a different `clipz` found on PATH)."""
+    if appimage := sysinfo.appimage_path():
+        return [appimage, "daemon", "--no-ui"]
     if sysinfo.is_frozen():
         cli = sysinfo.install_dir() / ("clipz-cli.exe" if sysinfo.IS_WINDOWS else "clipz-cli")
         return [str(cli if cli.is_file() else Path(sys.executable)), "daemon", "--no-ui"]

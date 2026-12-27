@@ -1,42 +1,75 @@
-"""Zero-dependency TOML configuration management for Clipz."""
+"""The Clipz settings: defaults for each system, the folders in use, and reading and writing config.toml."""
 
 from __future__ import annotations
 
 import copy
 import os
+import re
 import tomllib
 from pathlib import Path
 from typing import Any
 
-from .sysinfo import IS_WINDOWS
+from .sysinfo import IS_MACOS, IS_WINDOWS
 
 # Platform-specific default locations.
-_STAGING_DEFAULT = "%LOCALAPPDATA%/Clipz/staging" if IS_WINDOWS else "~/.cache/clipz/staging"
-_MINECRAFT_LOG = "%APPDATA%/.minecraft/logs/latest.log" if IS_WINDOWS else "~/.minecraft/logs/latest.log"
-_CS2_DIR = (
-    "C:/Program Files (x86)/Steam/steamapps/common/Counter-Strike Global Offensive/game/csgo"
-    if IS_WINDOWS
-    else "~/.local/share/Steam/steamapps/common/Counter-Strike Global Offensive/game/csgo"
-)
+if IS_WINDOWS:
+    _CLIPS_DEFAULT = "~/Videos/Clipz"
+    _STAGING_DEFAULT = "%LOCALAPPDATA%/Clipz/staging"
+    _MINECRAFT_LOG = "%APPDATA%/.minecraft/logs/latest.log"
+    _CS2_DIR = "C:/Program Files (x86)/Steam/steamapps/common/Counter-Strike Global Offensive/game/csgo"
+elif IS_MACOS:
+    _CLIPS_DEFAULT = "~/Movies/Clipz"
+    _STAGING_DEFAULT = "~/Library/Caches/Clipz/staging"  # Time Machine skips Caches, so it never backs up the buffer
+    _MINECRAFT_LOG = "~/Library/Application Support/minecraft/logs/latest.log"
+    _CS2_DIR = (
+        "~/Library/Application Support/Steam/steamapps/common/Counter-Strike Global Offensive/game/csgo"
+    )
+else:
+    _CLIPS_DEFAULT = "~/Videos/Clipz"
+    _STAGING_DEFAULT = "~/.cache/clipz/staging"
+    _MINECRAFT_LOG = "~/.minecraft/logs/latest.log"
+    _CS2_DIR = "~/.local/share/Steam/steamapps/common/Counter-Strike Global Offensive/game/csgo"
 
-DEFAULT_CONFIG: dict[str, Any] = {
-    "shortcuts": {
-        "global_enabled": False,
+# Portable Qt names: on a Mac "Meta" is the Control key, "Alt" is Option and "Ctrl" is Command. F-keys are no good there:
+# without fn they are the volume and brightness keys, and Option with one of those opens System Settings in mid-game.
+_SHORTCUTS = (
+    {
+        "save_clip": "Meta+Alt+S",
+        "save_30s": "Meta+Alt+Shift+S",
+        "screenshot": "Meta+Alt+P",
+        "toggle_recording": "Meta+Alt+R",
+        "bookmark": "Meta+Alt+B",
+        "toggle_overlay": "Meta+Alt+O",
+    }
+    if IS_MACOS
+    else {
         "save_clip": "Alt+F10",
         "save_30s": "Alt+F11",
         "screenshot": "Alt+F7",
         "toggle_recording": "Alt+F9",
         "bookmark": "Alt+F8",
         "toggle_overlay": "Alt+F6",
+    }
+)
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "shortcuts": {
+        "global_enabled": False,
+        **_SHORTCUTS,
         "open_settings": "Ctrl+,",
     },
+    "ui": {
+        "previews": True,  # clips play silently in the library, in place
+        "animations": True,
+        "autoplay_next": True,  # the player goes on to the next clip of the session
+    },
     "overlay": {
-        "show_on_start": False,
+        "show_game_hint": True,  # a short "press … to open Clipz" when a game starts
         "show_auto_clip_events": True,
-        "corner": "top-right",
+        "corner": "top-right",  # where those messages appear
     },
     "general": {
-        "clips_dir": "~/Videos/Clipz",
+        "clips_dir": _CLIPS_DEFAULT,
         "staging_dir": _STAGING_DEFAULT,
         "organize_by_game": True,
         "filename_template": "{game}_{trigger}_{date}_{time}",
@@ -50,7 +83,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "start_minimized": False,
     },
     "recorder": {
-        "capture_target": "screen",  # screen | portal | DP-1 | HDMI-A-1 | focused
+        "capture_target": "screen",  # screen | portal | DP-1 | HDMI-A-1 | focused; macOS: screen (the main display) | 2 | 3
         "fps": 60,
         "resolution": "0x0",  # 0x0 = native resolution, or e.g. 1920x1080
         "container": "mp4",  # mp4 | mkv
@@ -67,22 +100,26 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "audio_codec": "aac",  # aac | opus
         "audio_bitrate_kbps": 160,
         "backend": "auto",  # auto | gsr | ffmpeg   (gpu-screen-recorder is Linux-only; ffmpeg works everywhere)
-        "capture_method": "auto",  # Windows ffmpeg capture: auto | ddagrab | gdigrab
-        "ffmpeg_encoder": "auto",  # auto picks NVENC/AMF/QSV when they work, else x264
+        "capture_method": "auto",  # Windows: auto | ddagrab | gdigrab; macOS: auto | screencapturekit | avfoundation
+        "ffmpeg_encoder": "auto",  # auto picks the graphics card's encoder when it works, else x264
         "ffmpeg_input": "",  # advanced: custom ffmpeg video input, e.g. "-re -f lavfi -i testsrc=size=640x360:rate=30"
         "windows_system_audio": "auto",  # DirectShow loopback device name, "auto" or "none"
         "windows_mic_device": "",  # DirectShow microphone name (empty = no mic track)
+        "mac_system_audio": "auto",  # auto (ScreenCaptureKit) | the name of a loopback device such as BlackHole
+        "mac_mic_device": "default",  # default | a microphone's name
         "only_record_when_gaming": False,
         "game_poll_interval_sec": 3.0,
     },
     "autoclip": {
         "enabled": True,
-        "cooldown_seconds": 15,
-        "post_event_delay_seconds": 4,
+        "seconds_before": 12,  # how much a clip shows before its first play …
+        "post_event_delay_seconds": 4,  # … and after its last one
+        "cooldown_seconds": 15,  # between two clips of log watchers and loud moments
+        "games": {},  # what differs from the defaults in games_live, by game
         "gsi_enabled": True,
         "gsi_host": "127.0.0.1",
         "gsi_port": 7421,
-        "gsi_min_multikill": 3,
+        "gsi_min_multikill": 3,  # this and the next one are only read once, see _games_of_old_settings()
         "gsi_clip_bomb_defuse": True,
         "gsi_dota_min_kill_streak": 3,
         "cs2_gsi_config_dir": _CS2_DIR + "/cfg",
@@ -146,6 +183,8 @@ def config_dir() -> Path:
         return _migrate_legacy_dir(Path(xdg) / "clipz")
     if IS_WINDOWS:
         return _win_base("APPDATA", "AppData/Roaming") / "Clipz"
+    if IS_MACOS:
+        return Path.home() / "Library" / "Application Support" / "Clipz"
     return _migrate_legacy_dir(Path.home() / ".config" / "clipz")
 
 
@@ -155,6 +194,8 @@ def data_dir() -> Path:
         return _migrate_legacy_dir(Path(xdg) / "clipz")
     if IS_WINDOWS:
         return _win_base("LOCALAPPDATA", "AppData/Local") / "Clipz" / "data"
+    if IS_MACOS:
+        return Path.home() / "Library" / "Application Support" / "Clipz" / "data"
     return _migrate_legacy_dir(Path.home() / ".local" / "share" / "clipz")
 
 
@@ -164,6 +205,8 @@ def cache_dir() -> Path:
         return _migrate_legacy_dir(Path(xdg) / "clipz")
     if IS_WINDOWS:
         return _win_base("LOCALAPPDATA", "AppData/Local") / "Clipz" / "cache"
+    if IS_MACOS:
+        return Path.home() / "Library" / "Caches" / "Clipz"
     return _migrate_legacy_dir(Path.home() / ".cache" / "clipz")
 
 
@@ -173,6 +216,9 @@ def runtime_dir() -> Path:
         return _migrate_legacy_dir(Path(xdg) / "clipz")
     if IS_WINDOWS:
         return _win_base("LOCALAPPDATA", "AppData/Local") / "Clipz" / "run"
+    if IS_MACOS:
+        # Not in Caches: cleaning tools empty that folder, and the running recorder would lose touch with the app.
+        return Path.home() / "Library" / "Application Support" / "Clipz" / "run"
     return cache_dir() / "run"
 
 
@@ -205,12 +251,12 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 
 
 def _toml_escape(value: str) -> str:
-    return (
-        value.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\n", "\\n")
-        .replace("\t", "\\t")
-    )
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t")
+    return re.sub(r"[\x00-\x1f\x7f]", lambda found: f"\\u{ord(found.group()):04x}", escaped)
+
+
+def _toml_key(name: str) -> str:
+    return name if re.fullmatch(r"\w+", name, re.ASCII) else f'"{_toml_escape(name)}"'
 
 
 def _format_toml_value(value: Any) -> str:
@@ -233,7 +279,7 @@ def _format_toml_value(value: Any) -> str:
 
 def dumps_toml(cfg: dict[str, Any]) -> str:
     """Serialize configuration dictionary to valid TOML using pure Python stdlib."""
-    lines: list[str] = ["# Clipz Configuration — 100% Local, Zero Social\n"]
+    lines: list[str] = ["# Clipz settings. The app and the background recorder both read this file.\n"]
     for section, content in cfg.items():
         if not isinstance(content, dict):
             lines.append(f"{section} = {_format_toml_value(content)}")
@@ -251,8 +297,7 @@ def dumps_toml(cfg: dict[str, Any]) -> str:
         for sub_k, sub_v in nested_dicts:
             lines.append(f"\n[{section}.{sub_k}]")
             for kk, vv in sub_v.items():
-                key_fmt = f'"{_toml_escape(kk)}"' if any(c in kk for c in ". -/\\") else kk
-                lines.append(f"{key_fmt} = {_format_toml_value(vv)}")
+                lines.append(f"{_toml_key(kk)} = {_format_toml_value(vv)}")
         for arr_k, arr_items in array_of_tables:
             for item in arr_items:
                 lines.append(f"\n[[{section}.{arr_k}]]")
@@ -271,6 +316,24 @@ def dumps_toml(cfg: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _games_of_old_settings(autoclip: dict[str, Any]) -> dict[str, Any]:
+    """What the player had chosen before every game got settings of its own, as such settings."""
+
+    def number(key: str) -> int:
+        try:
+            return int(autoclip[key])
+        except (TypeError, ValueError):
+            return 3
+
+    fewest, streak = number("gsi_min_multikill"), number("gsi_dota_min_kill_streak")
+    counter_strike: dict[str, bool] = {"double": True} if fewest <= 2 else {}
+    counter_strike |= {key: False for key, kills in (("triple", 3), ("quad", 4), ("ace", 5)) if kills < fewest}
+    if not autoclip["gsi_clip_bomb_defuse"]:
+        counter_strike["defuse"] = False
+    games = {"Counter-Strike 2": counter_strike, "Dota 2": {"kill": True} if streak <= 2 else {}}
+    return {game: {"plays": plays} for game, plays in games.items() if plays}
+
+
 def load_config(path: Path | None = None) -> dict[str, Any]:
     """Load configuration merged with defaults; creates default file if absent."""
     target = path or config_path()
@@ -281,6 +344,8 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
     with target.open("rb") as fh:
         raw = tomllib.load(fh)
     cfg = _deep_merge(DEFAULT_CONFIG, raw)
+    if "games" not in raw.get("autoclip", {}):
+        cfg["autoclip"]["games"] = _games_of_old_settings(cfg["autoclip"])
     general = raw.get("general", {})
     migrated = False
     if isinstance(general, dict) and general.get("clips_dir") == "~/Videos/CachyClip":

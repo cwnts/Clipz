@@ -1,0 +1,69 @@
+"""The one place that loads Qt Multimedia, after telling it which video decoders are worth trying.
+
+Left alone, Qt opens every acceleration API it knows (VDPAU, CUDA, VAAPI, QSV, Vulkan) as soon as its media backend
+loads. With an NVIDIA card that takes up to seven seconds, and the window cannot appear before it is over. Given a
+list, Qt tries those when a clip is opened, and decodes in software if none of them works.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+_NVIDIA = "0x10de"
+
+
+def _graphics_vendors() -> set[str]:
+    found = set()
+    for file in Path("/sys/class/drm").glob("card*/device/vendor"):
+        try:
+            found.add(file.read_text(encoding="ascii").strip().lower())
+        except OSError:
+            continue
+    return found
+
+
+def decoders() -> str:
+    """The acceleration APIs to try, best first, in Qt's own spelling."""
+    if sys.platform == "win32":
+        return "d3d11va,dxva2"
+    if sys.platform == "darwin":
+        return "videotoolbox"
+    if _graphics_vendors() == {_NVIDIA}:
+        return "vdpau,cuda"  # VDPAU shows the first picture soonest, which is what a hover preview needs
+    return "vaapi,vdpau"
+
+
+# A choice the user made in the environment always wins. Clipz never encodes through Qt, so that list is empty.
+os.environ.setdefault("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", decoders())
+os.environ.setdefault("QT_FFMPEG_ENCODING_HW_DEVICE_TYPES", ",")
+
+try:  # Optional: without Qt Multimedia the still pictures stay still and clips open in another player.
+    from PyQt6.QtMultimedia import QAudioOutput as _QAudioOutput
+    from PyQt6.QtMultimedia import QMediaMetaData, QMediaPlayer, QVideoSink
+    from PyQt6.QtMultimediaWidgets import QVideoWidget
+
+    def _ignore(*_args: object) -> None:
+        pass
+
+    class QAudioOutput(_QAudioOutput):  # type: ignore[misc,valid-type]
+        """A sound output that can't freeze the app. Always use this one, never Qt's own class.
+
+        The first time Qt's sound thread disconnects from an output that was made in Python, PyQt needs the
+        interpreter lock to look for a Python disconnectNotify(). The main thread may be holding it inside stop() or
+        setSource(), waiting for that very thread. PyQt remembers the answer, so asking once right here prevents it.
+        """
+
+        def __init__(self, parent: Any = None) -> None:
+            super().__init__(parent)
+            self.volumeChanged.connect(_ignore)
+            self.volumeChanged.disconnect(_ignore)
+
+    HAS_MULTIMEDIA = True
+except ImportError:  # pragma: no cover - depends on the installed Qt modules
+    QAudioOutput = QMediaMetaData = QMediaPlayer = QVideoSink = QVideoWidget = None  # type: ignore[assignment,misc]
+    HAS_MULTIMEDIA = False
+
+__all__ = ["HAS_MULTIMEDIA", "QAudioOutput", "QMediaMetaData", "QMediaPlayer", "QVideoSink", "QVideoWidget", "decoders"]

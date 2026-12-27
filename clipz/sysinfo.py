@@ -1,8 +1,9 @@
-"""Small platform layer: OS detection, process helpers and bundled-tool lookup (Linux and Windows)."""
+"""Small platform layer: OS detection, process helpers and bundled-tool lookup (Linux, macOS and Windows)."""
 
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Any
 
 IS_WINDOWS = sys.platform == "win32"
 IS_LINUX = sys.platform.startswith("linux")
+IS_MACOS = sys.platform == "darwin"
 
 _STILL_ACTIVE = 259
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -27,6 +29,18 @@ def install_dir() -> Path:
     if is_frozen():
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
+
+
+def appimage_path() -> str:
+    """The AppImage file this program runs from, or "". The files inside sit on a mount that is gone after we exit."""
+    path = os.environ.get("APPIMAGE", "")
+    if not (IS_LINUX and is_frozen() and path):
+        return ""
+    # Programs started by some other AppImage inherit its variables; those must not be mistaken for ours.
+    mount = os.environ.get("APPDIR", "")
+    if mount and Path(mount).resolve() not in (install_dir(), *install_dir().parents):
+        return ""
+    return path
 
 
 def resource_dir() -> Path:
@@ -73,15 +87,38 @@ def setup_logging() -> Path | None:
     return log_file
 
 
+def _tool_folders() -> list[Path]:
+    """Where a packaged Clipz keeps ffmpeg and its other helper programs."""
+    roots = [install_dir()]
+    if IS_MACOS and is_frozen():
+        roots += [resource_dir(), install_dir().parent / "Resources"]
+    return [root / name for root in roots for name in ("bin", "ffmpeg", "ffmpeg/bin")]
+
+
 def setup_bundled_tools() -> None:
-    """Put a bundled ffmpeg (next to the Windows executable) first on PATH so every subprocess finds it."""
-    candidates = [install_dir() / "ffmpeg", install_dir() / "ffmpeg" / "bin", install_dir() / "bin"]
-    for folder in candidates:
+    """Put the ffmpeg and helpers that ship with a packaged Clipz (Windows installer, Mac app, AppImage) first on PATH."""
+    known = os.environ.get("PATH", "").split(os.pathsep)
+    path = list(known)
+    if IS_MACOS:
+        # Apps opened from the Finder do not get the shell's PATH, so Homebrew and MacPorts would go unnoticed.
+        extra = ("/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin")
+        path += [folder for folder in extra if folder not in path and os.path.isdir(folder)]
+    for folder in _tool_folders():
         if (folder / ("ffmpeg.exe" if IS_WINDOWS else "ffmpeg")).is_file():
-            current = os.environ.get("PATH", "")
-            if str(folder) not in current.split(os.pathsep):
-                os.environ["PATH"] = str(folder) + os.pathsep + current
-            return
+            if str(folder) not in path:
+                path.insert(0, str(folder))
+            break
+    if path != known:
+        os.environ["PATH"] = os.pathsep.join(path)
+
+
+def ffmpeg_install_hint() -> str:
+    """What to do when ffmpeg is missing. Every packaged Clipz brings its own."""
+    if IS_WINDOWS:
+        return "Reinstall Clipz, which comes with it, or run: winget install Gyan.FFmpeg"
+    if IS_MACOS:
+        return "Download Clipz again, which comes with it, or run: brew install ffmpeg"
+    return "Install it with your package manager, for example: sudo pacman -S ffmpeg"
 
 
 def no_window_kwargs() -> dict[str, Any]:
@@ -89,6 +126,14 @@ def no_window_kwargs() -> dict[str, Any]:
     if IS_WINDOWS:
         return {"creationflags": subprocess.CREATE_NO_WINDOW}  # type: ignore[attr-defined]
     return {}
+
+
+def background_command(cmd: list[str]) -> tuple[list[str], dict[str, Any]]:
+    """(command, subprocess kwargs) for optional work, like artwork, that must never compete with a running game."""
+    if IS_WINDOWS:
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.IDLE_PRIORITY_CLASS  # type: ignore[attr-defined]
+        return cmd, {"creationflags": flags}
+    return (["nice", "-n", "15", *cmd] if shutil.which("nice") else cmd), {}
 
 
 def detached_kwargs() -> dict[str, Any]:
@@ -171,6 +216,10 @@ def process_image_path(pid: int) -> str:
             return ""
         finally:
             kernel32.CloseHandle(handle)
+    if IS_MACOS:
+        from . import macos
+
+        return macos.process_path(pid)
     try:
         return os.readlink(f"/proc/{pid}/exe")
     except OSError:
@@ -178,10 +227,14 @@ def process_image_path(pid: int) -> str:
 
 
 def process_argv(pid: int) -> list[str] | None:
-    """The process's command line (Linux), or [image path] (Windows). None if the process is gone."""
+    """The process's command line, or just [image path] on Windows. None if the process is gone."""
     if IS_WINDOWS:
         image = process_image_path(pid)
         return [image] if image else None
+    if IS_MACOS:
+        from . import macos
+
+        return macos.process_argv(pid)
     try:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
@@ -190,7 +243,7 @@ def process_argv(pid: int) -> list[str] | None:
 
 
 def terminate_process(pid: int, *, force: bool = False) -> bool:
-    """Ask a process to stop (SIGTERM/SIGKILL on Linux; hard terminate on Windows). True if it was signalled."""
+    """Ask a process to stop (SIGTERM or SIGKILL; a hard terminate on Windows). True if it was signalled."""
     if not IS_WINDOWS:
         import signal
 
@@ -211,9 +264,13 @@ def terminate_process(pid: int, *, force: bool = False) -> bool:
 
 def list_pids() -> list[int]:
     """PIDs of every running process."""
+    if IS_MACOS:
+        from . import macos
+
+        return macos.list_pids()
     if not IS_WINDOWS:
         try:
-            return [int(entry.name) for entry in Path("/proc").iterdir() if entry.name.isdigit()]
+            return [int(name) for name in os.listdir("/proc") if name.isdigit()]
         except OSError:
             return []
     import ctypes
@@ -256,7 +313,11 @@ def list_pids() -> list[int]:
 
 
 def foreground_window() -> tuple[int, str] | None:
-    """(pid, title) of the window that has focus (Windows), or None."""
+    """(pid, title) of the window that has focus on Windows, or (pid, app name) of the app in front on macOS."""
+    if IS_MACOS:
+        from . import macos
+
+        return macos.front_app()
     if not IS_WINDOWS:
         return None
     import ctypes
@@ -274,3 +335,27 @@ def foreground_window() -> tuple[int, str] | None:
     pid = wintypes.DWORD(0)
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     return (int(pid.value), buffer.value) if pid.value else None
+
+
+def foreground_is_fullscreen() -> bool:
+    """Whether the window in front covers a whole monitor on Windows, the way games do."""
+    if not IS_WINDOWS:
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    class MonitorInfo(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("whole", wintypes.RECT), ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+
+    user32 = ctypes.WinDLL("user32")  # type: ignore[attr-defined]
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.MonitorFromWindow.argtypes, user32.MonitorFromWindow.restype = [wintypes.HWND, wintypes.DWORD], wintypes.HMONITOR
+    user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MonitorInfo)]
+    hwnd, window, monitor = user32.GetForegroundWindow(), wintypes.RECT(), MonitorInfo(size=ctypes.sizeof(MonitorInfo))
+    if not hwnd or not user32.GetWindowRect(hwnd, ctypes.byref(window)):
+        return False
+    if not user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, 2), ctypes.byref(monitor)):  # MONITOR_DEFAULTTONEAREST
+        return False
+    whole = monitor.whole
+    return window.left <= whole.left and window.top <= whole.top and window.right >= whole.right and window.bottom >= whole.bottom

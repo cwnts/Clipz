@@ -1,135 +1,332 @@
 # Clipz
 
-Ultra-lightweight, 100% local game clipping software for **Windows and Linux** (built on and for CachyOS/Arch).  
-All the core clipping, auto-clipping, auto-naming, and editing tools you want from Medal — **with zero social feed, zero accounts, zero Electron bloat, and zero telemetry.**
+Clipz remembers the last minute of your game and saves it as a clip when you press a hotkey, or by itself when you make
+a play worth keeping. It runs on Windows, macOS and Linux, and your clips stay on your computer: there is no account, no
+upload and no tracking.
 
-## Why It's So Lightweight
-- **GPU capture**: on Linux, [`gpu-screen-recorder`](https://git.dec05eba.com/gpu-screen-recorder/about/) gives zero-copy NVENC/VAAPI/AMF replay buffering directly in RAM. On Windows (and Linux without it) Clipz uses a rolling ffmpeg buffer with NVENC/AMF/QuickSync when available.
-- **Native Qt6 desktop app**: a fast dark-mode library, built-in video player and editor, and settings UI (`clipz-app`) with a system-tray mode, written against PyQt6 and nothing else.
-- **No other Python packages**: the daemon, CLI and auto-clip engine are 100% standard library (`tomllib`, `sqlite3`, `http.server`).
-- **Optional local web UI (`127.0.0.1:7420`)** with zero external JS/CSS.
+![The home page of Clipz with the last session, its best play and the favorites](docs/images/home.png)
 
-## Features
-- **Auto game detection** (new in 2.0): Clipz finds supported games on any Steam library or drive (Windows and Linux) and creates their auto-clip config files for you. Today that is Counter-Strike 2 and Dota 2; it keeps the files repaired when you change a port and sets up a game as soon as you install it. See Settings → Auto-clip → Supported games, or `clipz games`.
-- **Instant Replay Buffer**: Save the last 10s, 30s, 60s, 5m, or 10m with a single hotkey, plus continuous recording toggle and instant GPU screenshots.
-- **Starts itself**: opening the desktop app starts the replay buffer and auto-clipper (configurable), and it can launch at login straight into the tray.
-- **Auto-Clipping Engine** (needs a supported event source; Clipz never guesses highlights from arbitrary gameplay):
-  - **Counter-Strike 2 Game State Integration (GSI)** on `127.0.0.1:7421`: triple kills, quad kills and aces, as **one clip per round** that starts 5 seconds before your first kill and ends 5 seconds after your last one. Your own bomb defuses count only when CS2 confirms you made them. Only *your* play counts; spectated players are ignored. One-click config install in Settings.
-  - **Dota 2 GSI** kill streaks through the same listener (Dota needs its own `gamestate_integration_*.cfg`, not installed automatically).
-  - **Game Log Regex Watcher** (Minecraft advancements/challenges, or any game that writes a log).
-  - **Optional PipeWire Audio Spike Trigger** (clips hype reactions above a configurable dB threshold; works in any game).
-  - Configurable post-event delay (captures the reaction/aftermath) and cooldown protection.
-  - The **Library** page shows which sources are live and what they are waiting for; **Diagnostics** shows the detail.
-- **Auto-Naming & Per-Game Folders**:
-  - Detects active games via Steam/Proton `/proc` (`SteamAppId` + local `appmanifest_*.acf`), Hyprland, Sway, KDE Plasma, and X11.
-  - Renames and organizes clips automatically, e.g. `~/Videos/Clipz/Counter-Strike_2/Counter-Strike_2_TripleKill_2026-12-02_21-14-08.mp4`.
-- **Built-in Player & Editor** (its own tab): click any clip to watch it with frame stepping, speed control, separate game/mic audio tracks and fullscreen. Drag handles on a thumbnail timeline to pick a range, then keep it (fast or frame-exact), cut it out, shrink it for Discord, export a GIF, save a still frame, or mute/mix audio tracks. Every edit saves a new clip and never overwrites the original. Shortcuts: `Space` play/pause, `←/→` skip 1 s (`Shift` 5 s), `,` `.` step a frame, `I`/`O` set start/end, `L` loop.
-- **Built-in Clip Toolkit (UI + CLI)**:
-  - **Fast Lossless & Frame-Accurate Trimmer**
-  - **Discord / Chat Size Compressor** (one-click 10 MB, 25 MB, 50 MB targets)
-  - **Multi-Track Audio Tools** (records game audio + mic on separate tracks; mute mic, mix tracks, mute all, or extract MP3)
-  - **Crisp Palette-Optimized GIF Exporter**
-  - **Timestamped Highlight Bookmarks**
-  - **Automatic Storage Quota Cleanup** (protects favorited clips)
+## Download
 
-## Install
+| System | File | What it is |
+|---|---|---|
+| Windows 10 and 11, 64-bit | [Clipz-Setup-3.0.0.exe][win-setup] | Installer |
+| | [Clipz-3.0.0-windows-x64.zip][win-zip] | The same without installing: unpack it and start `Clipz.exe` |
+| macOS 14.4 or newer | [Clipz-3.0.0-macos-apple-silicon.dmg][mac-arm] | For Macs with an M1 or newer |
+| | [Clipz-3.0.0-macos-intel.dmg][mac-intel] | For Macs with an Intel processor |
+| Linux, x86_64 | [Clipz-3.0.0-linux-x86_64.AppImage][linux-appimage] | One file for distributions from 2022 or newer |
+| | [clipz-3.0.0-1-any.pkg.tar.zst][linux-arch] | Package for Arch Linux, CachyOS and their relatives |
 
-### Windows 10 / 11
-Download from the [latest release](https://github.com/dillonjohnson729-byte/Clipz/releases/latest):
-- **`Clipz-Setup-<version>.exe`**: installer (Start menu entry, optional start-at-login).
-- **`Clipz-<version>-windows-x64.zip`**: portable build; unzip anywhere and run `Clipz.exe`.
+[win-setup]: https://github.com/cwnts/Clipz/releases/download/v3.0.0/Clipz-Setup-3.0.0.exe
+[win-zip]: https://github.com/cwnts/Clipz/releases/download/v3.0.0/Clipz-3.0.0-windows-x64.zip
+[mac-arm]: https://github.com/cwnts/Clipz/releases/download/v3.0.0/Clipz-3.0.0-macos-apple-silicon.dmg
+[mac-intel]: https://github.com/cwnts/Clipz/releases/download/v3.0.0/Clipz-3.0.0-macos-intel.dmg
+[linux-appimage]: https://github.com/cwnts/Clipz/releases/download/v3.0.0/Clipz-3.0.0-linux-x86_64.AppImage
+[linux-arch]: https://github.com/cwnts/Clipz/releases/download/v3.0.0/clipz-3.0.0-1-any.pkg.tar.zst
 
-ffmpeg is bundled, so there is nothing else to install. Notes for Windows:
-- Screen capture uses ffmpeg (`ddagrab` on the GPU, `gdigrab` as a fallback) and your GPU's hardware encoder when it has one (NVIDIA NVENC, AMD AMF, Intel QuickSync), else x264. Games in **borderless or windowed** mode capture best.
-- **System audio** needs a loopback device. Enable *Stereo Mix* in Windows Sound settings, or install `virtual-audio-capturer`, then pick it in Settings → Capture → Windows capture (use *Detect audio devices*). Without one, clips are recorded without sound. A microphone track is optional there too.
-- System-wide hotkeys use Windows' own hotkey registration; keys another program already owns are shown as conflicts.
-- Audio-spike clipping isn't available on Windows yet.
-- Windows SmartScreen may warn about an unsigned app the first time; choose *More info → Run anyway*.
+Checksums are in `SHA256SUMS` on the [release page](https://github.com/cwnts/Clipz/releases/latest).
 
-### Linux (CachyOS / Arch)
-**Recommended: build and install the package**
+## First start
+
+### Windows
+
+The installer isn't signed, so Windows SmartScreen may stop it. Choose **More info**, then **Run anyway**. You don't need
+administrator rights.
+
+- **Game sound:** Clipz needs a loopback device to record what you hear. Turn on *Stereo Mix* in the sound settings of
+  Windows, or install virtual-audio-capturer. Clipz looks for them by itself. If yours has another name, for example
+  because your Windows isn't in English, choose it under Settings, Recording. Without one, clips have no game sound.
+- **Microphone:** choose it under Settings, Recording.
+- **Picture:** Clipz records the first screen. Set your game to borderless or windowed mode. If clips come out black,
+  change "Screen capture" to "Compatible" under Settings, Recording.
+
+### macOS
+
+1. Open the disk image, drag Clipz into Applications and open it from there.
+2. The first time, macOS says that it could not verify Clipz, because Clipz has no paid Apple developer signature. Choose
+   **Done**. Then open System Settings, **Privacy & Security**, scroll down to "Clipz was blocked" and choose
+   **Open Anyway**. You need to do this once for every new version.
+3. In the same place, allow Clipz under **Screen & System Audio Recording** (macOS 14 calls it Screen Recording). Allow the
+   microphone too if you want your voice in your clips. Then open Clipz again.
+
+If recording doesn't start after an update, remove Clipz from that list and allow it once more.
+
+Clipz records picture, game sound and microphone with Apple's ScreenCaptureKit, so you need no extra sound driver. If that
+can't start, Clipz falls back to ffmpeg.
+
+### Linux
+
+Make the AppImage executable, then open it:
+
 ```bash
-makepkg -si
-systemctl --user enable --now clipz.service   # optional: replay buffer without the app open
+chmod +x Clipz-3.0.0-linux-x86_64.AppImage
+./Clipz-3.0.0-linux-x86_64.AppImage
 ```
-Or install a prebuilt package from the release page:
-```bash
-sudo pacman -U clipz-2.0.0-1-any.pkg.tar.zst
-```
-Launch **Clipz** from your KDE Plasma Application Launcher (or run `clipz-app`).  
-An optional matching **Clipz Crimson (Black & Dark Red)** KDE Plasma system color scheme is also installed under **System Settings → Colors & Themes → Colors**.
 
-**Or: one-command user install (no package)**
+**On Wayland you also need [gpu-screen-recorder](https://git.dec05eba.com/gpu-screen-recorder/about/).** Clipz uses it
+whenever it is installed. Without it Clipz records with ffmpeg, and that only works on X11.
+
+On Arch Linux and CachyOS, use the package. It brings gpu-screen-recorder and everything else:
+
 ```bash
-./install-clipz.sh
+sudo pacman -U clipz-3.0.0-1-any.pkg.tar.zst
 ```
-This installs into `~/.local`. If an older system package is also installed, remove it (`sudo pacman -R clipz`) so the old launcher doesn't shadow the new one.
+
+To keep the replay buffer running even without the app, run `systemctl --user enable --now clipz.service`.
+
+## Recording
+
+The replay buffer turns on when Clipz opens. It records 60 frames per second at the resolution of your screen, with game
+sound and microphone on separate tracks. You can change this under Settings, Recording.
+
+**The buffer runs whenever Clipz is open, not only in games.** To pause it on the desktop, turn on "Only record while a game
+is running" in the same place. Only the clips you or Clipz save are kept.
+
+## Your clips
+
+The rail on the left has your clips, your favorites and your games. The strip at the top shows what is being recorded and
+the hotkeys for it. Home opens with your last session and its best play. Below are your favorites, your best plays and
+earlier sessions.
+
+Clips with three, four, and five or more kills carry a bronze, silver and gold medal. The search (Ctrl+F) finds plays,
+games, days and tags.
+
+Clips may use 50 GB. When that is full, **Clipz deletes the oldest ones by itself**. Favorites always stay. You can change
+both under Settings, Library.
 
 ## Hotkeys
 
-Clipz has two kinds of keyboard shortcuts, both editable in **Settings → Shortcuts**:
+| | Windows and Linux | macOS |
+|---|---|---|
+| Save the last minute | Alt+F10 | Control+Option+S |
+| Save the last 30 seconds | Alt+F11 | Control+Option+Shift+S |
+| Start or stop a recording | Alt+F9 | Control+Option+R |
+| Bookmark this moment | Alt+F8 | Control+Option+B |
+| Screenshot | Alt+F7 | Control+Option+P |
+| Open or close the overlay | Alt+F6 | Control+Option+O |
 
-- **In-app shortcuts** work whenever a Clipz window has focus. Any key works, including bare keys.
-- **System-wide hotkeys** work while a game has focus (Windows and KDE assign the keys themselves; elsewhere see the options below). Turn on **Enable system-wide hotkeys** and keep Clipz running (it lives in the tray when you close the window). To avoid breaking typing everywhere, a system-wide hotkey needs `Ctrl`, `Alt` or `Meta`, or must be an F-key. Bare keys such as `Backspace` stay in-app only, and Settings tells you which is which.
-  - **KDE Plasma**: Clipz assigns the keys in KDE directly (no manual step) and reports conflicts, for example if `Meta+L` is already Lock Session.
-  - **Other desktops (GNOME, Hyprland, …)**: uses the XDG GlobalShortcuts portal, which needs the optional `python-dbus` and `python-gobject` packages; your desktop may ask you to confirm the keys.
+**At first these only work while Clipz is in front.** To use them in games, choose "Use hotkeys in games" on the home page.
+You can change the keys under Settings, Hotkeys. Clipz has to keep running, but its window can be closed: it stays in the
+tray, or in the menu bar on a Mac.
 
-You can also skip the app entirely and bind the CLI in your compositor:
+On Windows, macOS and KDE Plasma this works right away. Other Linux desktops need the packages `python-dbus` and
+`python-gobject`, and a desktop portal that supports global shortcuts. The AppImage can't use those packages. In that case,
+bind the [commands](#commands) of Clipz to keys in the settings of your desktop. With the AppImage, write the path of the
+file instead of `clipz`. For example in Hyprland:
 
-### Hyprland (`~/.config/hypr/hyprland.conf`)
 ```ini
 bind = ALT, F10, exec, clipz save
-bind = ALT, F11, exec, clipz save --seconds 30
-bind = ALT, F9,  exec, clipz record-toggle
-bind = ALT, F8,  exec, clipz bookmark
-bind = ALT, F7,  exec, clipz screenshot
+bind = ALT, F9, exec, clipz record-toggle
+bind = ALT, F8, exec, clipz bookmark
 ```
 
-### KDE Plasma 6 (without the app)
-Open **System Settings → Keyboard → Shortcuts → Add New → Command**:
-- `clipz save` → `Alt+F10`
-- `clipz save --seconds 30` → `Alt+F11`
-- `clipz record-toggle` → `Alt+F9`
-- `clipz bookmark` → `Alt+F8`
-- `clipz screenshot` → `Alt+F7`
+Or in Sway:
 
-### Sway (`~/.config/sway/config`)
 ```ini
 bindsym Mod1+F10 exec clipz save
-bindsym Mod1+F9  exec clipz record-toggle
-bindsym Mod1+F8  exec clipz bookmark
+bindsym Mod1+F9 exec clipz record-toggle
+bindsym Mod1+F8 exec clipz bookmark
 ```
 
-These CLI commands need the replay buffer running (start it from the app, or enable the `clipz.service` user unit).
+## Auto-clipping
 
-## Auto-clipping setup (CS2, Dota 2)
-Nothing to do: Clipz detects the game, writes its config file into the right folder (even on another drive) and keeps it up to date. Check or trigger it any time:
+Clipz notices which game you play and saves a clip when you make a play that counts. Plays that follow each other quickly
+share one clip, named after the best of them. A clip begins 12 seconds before the first play and ends 4 seconds after the
+last one.
+
+Your games are listed under Settings, Auto-clipping. For each of them you can tick the plays that count, choose how much is
+kept before and after, or turn it off.
+
+![The settings for auto-clipping, with the plays of one game](docs/images/auto-clipping.png)
+
+| Game | Clipped from the start | You can add | What you do once |
+|---|---|---|---|
+| Counter-Strike 2 | Triple and quad kills, aces, knife kills, bomb defuses | Every kill, headshots, double kills, Zeus kills, round MVPs, assists, deaths, match wins | Restart the game after Clipz has found it |
+| Dota 2 | Double, triple and ultra kills, rampages, kill streaks, match wins | Every kill, picking up the Aegis, assists, deaths | Add `-gamestateintegration` to the launch options in Steam |
+| Rainbow Six Siege (Windows) | Double, triple and quad kills, aces, clutches | Every kill, headshots, deaths | Keep Match Replay turned on in the game's settings |
+| Rocket League (Windows, Linux) | Goals, with aerial, long and overtime goals named as such, hat tricks, epic saves, match wins | Saves, assists, demolitions | Restart the game after Clipz has found it |
+| League of Legends (Windows, macOS) | Double, triple, quadra and pentakills, aces of your team, stolen dragons and barons, match wins | Every kill, dragons, barons, assists, deaths | Nothing |
+| War Thunder | Every kill, double, triple and quad kills, five or more | Deaths | Type your player name into Clipz |
+| Minecraft, Java Edition | Challenges, advancements, player kills | Deaths | Nothing. On servers the game has to be set to English |
+| World of Warcraft | Boss kills, Mythic+ runs in time, player kills | Deaths | Turn on advanced combat logging in the game's network settings. Type `/combatlog` in the chat when you start to play |
+| Elite Dangerous (Windows, Linux) | Commander kills | Deaths | Nothing |
+| F1 25, F1 24, F1 23 (Windows, Linux) | Fastest laps, race wins | Overtakes, collisions | Turn on UDP telemetry in the game's settings, with port 20777 |
+| Team Fortress 2, Counter-Strike: Source, Half-Life 2: Deathmatch, Garry's Mod, Day of Defeat: Source | Double, triple and quad kills, five or more | Every kill, deaths | Add `-condebug` to the launch options in Steam |
+
+### How Clipz knows
+
+Clipz never reads a game's memory and never puts code into a game. In the games above it only uses what the game itself
+tells other programs:
+
+- **Official interfaces:** Counter-Strike 2 and Dota 2 report through their game-state interface, Rocket League through its
+  Stats API, League of Legends through Riot's live data, and F1 through its telemetry. Clipz turns this on by itself
+  where a file is needed for it: it puts a small one into the folder of Counter-Strike 2 and Dota 2, and changes the settings
+  file of Rocket League. You can switch that off under Settings, Auto-clipping.
+- **What the game writes or shows itself:** the log of Minecraft, the combat log of World of Warcraft, the flight journal of
+  Elite Dangerous, the console log of the older Valve games, and the battle log that War Thunder shows on your computer.
+- **Replays:** Rainbow Six Siege saves a match replay after every round, and Clipz reads your kills from it. So these clips
+  only appear when the round is over. While you play it, the replay buffer reaches back five and a half minutes.
+
+### Any other game
+
+You can show Clipz what to look for. Save a clip in which your play can be seen, open the game under Settings,
+Auto-clipping, and choose **Show a play**. Then draw a box around a kill line or a word such as "Victory". While you play,
+Clipz looks at that part of the screen four times a second and saves a clip when it appears. This takes a few percent of one
+processor core.
+
+It works best with something that only shows up for your own plays, such as the kill line with your name. You can try it on
+your clip before you save it.
+
+Clipz can also follow a log file with rules of your own. On Linux it can clip when your microphone suddenly gets loud.
+
+If nothing is clipped, check that the replay buffer is on. **Diagnostics**, below the settings, shows what Clipz is
+listening to and what is missing.
+
+## The overlay
+
+Press Alt+F6 (Control+Option+O on a Mac) in a game to open the overlay, and Esc to go back. It shows the clips and bookmarks
+of your session on a line. You can watch a clip, save a new one, take a screenshot, start a recording or turn the replay
+buffer off. While you play, a short message in a corner tells you when a play was clipped.
+
+![The overlay above a game, with the clips of the session](docs/images/overlay.png)
+
+The overlay is an ordinary window above your game, like something on a second screen. Nothing is put into the game. Where it
+can be seen depends on your system:
+
+| System | The overlay appears |
+|---|---|
+| Windows | Above borderless and windowed games. Games in exclusive full screen cover it. Since Windows 10 version 2004 it stays out of your recordings. |
+| macOS | Above windowed and full-screen games |
+| KDE Plasma, Hyprland, Sway, niri and COSMIC, on Wayland | Above windowed and full-screen games, with the Arch package |
+| Linux with X11 | Above windowed and full-screen games |
+| GNOME and other Wayland desktops, and the AppImage on Wayland | As a normal window that covers the screen. There are no messages in the corner. |
+
+If a game covers the overlay, switch the game to borderless or windowed full screen.
+
+## The editor
+
+![The editor with a part in slow motion and a text](docs/images/editor.png)
+
+- **Cut:** split a clip, remove parts, and give every part its own speed from a quarter to four times. For clips with known
+  kills, one button keeps only the kills and another adds slow motion at the last one.
+- **Frame:** 16:9, vertical 9:16, square or 4:5. Zoom in up to five times, separately for every part, and drag the picture
+  to where the action is.
+- **Text:** place it with the mouse, and choose on the timeline when it shows.
+- **Sound:** set game and microphone separately, add music, fade in and out.
+- **Export:** a video, a GIF of up to 30 seconds, or the sound as MP3. You can keep a video under 10, 25 or 50 MB, or make
+  its picture smaller. Any frame can be saved as a PNG.
+
+If you only shorten a clip, choose between two ways: exact to the frame, or a fast copy without any loss that may begin up to
+a second early.
+
+Every change can be undone. An export is always a new file, and the recording itself is never changed.
+
+| Key | |
+|---|---|
+| Space | Play or pause |
+| Left, Right | 5 seconds back or forward, with Shift 1 second |
+| Ctrl+Left, Ctrl+Right | Previous or next play |
+| `,` and `.` | One frame back or forward |
+| I, O | Start or end the clip here |
+| S, Delete | Split here, remove this part |
+| T | Add a text |
+| Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
+| Ctrl+S | Export |
+| F | Full screen |
+
+On a Mac, use Command instead of Ctrl.
+
+## Commands
+
+The most important things also work from a terminal:
+
 ```bash
-clipz games            # show detected games and their status
-clipz games --install  # set up / repair every detected game now
+clipz save                              # save the last minute
+clipz save --seconds 30                 # save the last 30 seconds
+clipz record-toggle                     # start or stop a recording
+clipz bookmark "Nice shot"              # bookmark this moment
+clipz screenshot                        # save a screenshot
+clipz list --favorites                  # list your clips
+clipz trim clip.mp4 --start 5 --end 20  # shorten a clip without loss
+clipz compress clip.mp4 --target-mb 10  # make it small enough for Discord
+clipz gif clip.mp4 --start 2 --end 6    # turn a part into a GIF
+clipz audio clip.mp4 --mode mute-mic    # remove your voice
+clipz cleanup --dry-run                 # how many clips a cleanup would delete
+clipz games                             # what Clipz catches in which game
+clipz ui --open                         # open your library in the browser
+clipz doctor                            # check this computer and say what is missing
 ```
-or open **Settings → Auto-clip → Supported games**. Then restart the game once so it reads the config. **Dota 2** also needs the launch option `-gamestateintegration` (Steam → right-click Dota 2 → Properties) because Steam doesn't let other programs set it.
 
-The Library's **Auto-clip** card changes from *Waiting for game data…* to showing your last auto-clip once events arrive. If nothing is clipped: check that the replay buffer is **Recording** (sidebar), that the card says *Listening*, and look at **Diagnostics** for the state of each source. If a game isn't found, add its Steam library under *Extra Steam library folders*.
+`save` and `record-toggle` need Clipz to be running. `clipz <command> --help` shows all options.
 
-## Useful CLI Commands
+The command has another name in some downloads:
+
+- **Windows:** `clipz-cli.exe`, next to `Clipz.exe`
+- **macOS:** `/Applications/Clipz.app/Contents/MacOS/clipz-cli`
+- **AppImage:** the file itself, for example `./Clipz-3.0.0-linux-x86_64.AppImage save`
+
+## Files and folders
+
+| | Windows | macOS | Linux |
+|---|---|---|---|
+| Clips | `Videos\Clipz` | `~/Movies/Clipz` | `~/Videos/Clipz` |
+| Settings | `%APPDATA%\Clipz` | `~/Library/Application Support/Clipz` | `~/.config/clipz` |
+| Library and taught plays | `%LOCALAPPDATA%\Clipz\data` | `~/Library/Application Support/Clipz/data` | `~/.local/share/clipz` |
+| Previews and logs | `%LOCALAPPDATA%\Clipz\cache` | `~/Library/Caches/Clipz` | `~/.cache/clipz` |
+
+Every game gets its own folder, and clips are named after the play, for example
+`Counter-Strike_2/Counter-Strike_2_TripleKill_2026-12-02_21-14-08.mp4`.
+
+All settings are in the app. They are stored in `config.toml`, and `clipz config-path` shows where that is.
+
+Clipz only talks to programs on your own computer. Counter-Strike 2 and Dota 2 report to `127.0.0.1:7421`, and the library in
+the browser is at `127.0.0.1:7420`.
+
+## Building it yourself
+
+On Linux, from a copy of this repository:
+
 ```bash
-clipz app --background                          # Launch the desktop app minimized to the tray
-clipz doctor                                    # Verify your setup (recorder, games, hotkeys)
-clipz games --install                           # Detect games and write their auto-clip configs
-clipz ui --open                                 # Open the local web library (http://127.0.0.1:7420)
-clipz list                                      # List saved clips
-clipz trim clip.mp4 --start 5 --end 20          # Fast lossless trim
-clipz compress clip.mp4 --target-mb 10          # Compress under 10 MB for Discord
-clipz audio clip.mp4 --mode mute-mic            # Strip mic track (keeps game audio)
-clipz gif clip.mp4 --start 2 --end 6            # Export crisp GIF
-clipz cleanup --dry-run                         # Preview storage quota cleanup
+makepkg -si           # Arch package
+./install-clipz.sh    # or into ~/.local, without a package
+bin/clipz-app         # or just start it from here
 ```
 
-## Configuration
-Everything is in the desktop app's **Settings** page (capture, library, auto-clipping, game bar, shortcuts, startup), or edit `~/.config/clipz/config.toml`.  
-Capture and auto-clip changes restart the background engine automatically when you save. Tip: enable **Only record while a game is running** to pause the buffer on the desktop.
+The installer, the disk images and the AppImage need Python 3.14 and the versions in `packaging/requirements.txt`. The
+complete steps are in `.github/workflows/release.yml`. In short:
 
-The recorder's own output is kept in `~/.cache/clipz/recorder.log` and shown on the Diagnostics page.
+Windows, with Inno Setup installed:
 
-The **game bar** shows replay-buffer status, surfaces auto-clip detections, and provides quick save/screenshot controls. Toggle it from the sidebar or with the configurable `Alt+F6` shortcut. It is a compositor-managed desktop window, not an injected Steam/Discord-style overlay; it may not appear over exclusive-fullscreen games, and Wayland compositors may ignore its configured corner. Borderless/windowed mode and system-wide hotkeys provide the most reliable in-game workflow.
+```bat
+py -3.14 -m venv .venv
+.venv\Scripts\pip install -r packaging\requirements.txt
+.venv\Scripts\python packaging\make_icons.py
+.venv\Scripts\pyinstaller --noconfirm --clean packaging\clipz.spec
+.venv\Scripts\python packaging\fetch_ffmpeg.py build\ffmpeg
+xcopy /i build\ffmpeg\bin dist\Clipz\ffmpeg
+iscc /DAppVersion=3.0.0 packaging\windows\clipz.iss
+```
+
+macOS, with Python from python.org:
+
+```bash
+python3.14 -m venv .venv && .venv/bin/pip install -r packaging/requirements.txt
+PYTHON=.venv/bin/python packaging/macos/build.sh
+```
+
+AppImage:
+
+```bash
+docker run --rm -v "$PWD:/src" -w /src almalinux:9 packaging/linux/build-appimage.sh
+```
+
+The tests run with `python -m unittest discover -s tests`. The pictures on this page are made by
+`python packaging/make_screenshots.py`, with made-up clips.
+
+## Licence
+
+Clipz is free software under the [MIT licence](LICENSE). The downloads for Windows and macOS and the AppImage also contain
+PyQt6 and ffmpeg, so each of them as a whole is under the GPL v3. The fonts are under the SIL Open Font License. Details are
+in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Clipz is not affiliated with the makers of the games it supports. Their names belong to their owners.

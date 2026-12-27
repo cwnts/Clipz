@@ -1,13 +1,24 @@
 # Maintainer: Clipz Local Packaging
 pkgname=clipz
-pkgver=2.0.0
+pkgver=3.0.0
 pkgrel=1
-pkgdesc="Clipz - lightweight local-only game clipping app for CachyOS"
+pkgdesc="Light, local-only game clipping with instant replay and auto-clips"
 arch=('any')
-license=('MIT')
+url='https://github.com/cwnts/Clipz'
+license=('MIT' 'OFL-1.1')
 conflicts=('cachyclip')
 replaces=('cachyclip')
-depends=('python>=3.11' 'python-pyqt6' 'qt6-svg' 'qt6-multimedia' 'qt6-multimedia-ffmpeg' 'gpu-screen-recorder' 'ffmpeg' 'libnotify')
+depends=(
+    'python>=3.11'
+    'python-pyqt6'
+    'qt6-svg'
+    'qt6-multimedia'
+    'qt6-multimedia-ffmpeg'
+    'layer-shell-qt'
+    'gpu-screen-recorder'
+    'ffmpeg'
+    'libnotify'
+)
 optdepends=(
     'pipewire: audio spike auto-clipping via pw-record'
     'kdotool: active window detection on KDE Plasma Wayland'
@@ -22,6 +33,9 @@ package() {
     install -dm755 "${pkgdir}/usr/lib/clipz"
     cp -r "${src_root}/clipz" "${pkgdir}/usr/lib/clipz/"
     find "${pkgdir}/usr/lib/clipz" -type d -name __pycache__ -prune -exec rm -rf -- {} +
+    # Nobody can write __pycache__ there later, so without this every start would compile everything again.
+    python -m compileall -q -s "${pkgdir}" "${pkgdir}/usr/lib/clipz"
+    chmod -R u=rwX,go=rX "${pkgdir}/usr/lib/clipz"
 
     install -Dm755 "${src_root}/bin/clipz" "${pkgdir}/usr/bin/clipz"
     install -Dm755 "${src_root}/bin/clipz-app" "${pkgdir}/usr/bin/clipz-app"
@@ -35,6 +49,9 @@ package() {
         "${pkgdir}/usr/share/icons/hicolor/scalable/apps/clipz.svg"
     install -Dm644 "${src_root}/share/ClipzCrimson.colors" \
         "${pkgdir}/usr/share/color-schemes/ClipzCrimson.colors"
-    install -Dm644 "${src_root}/LICENSE" \
-        "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+
+    install -Dm644 "${src_root}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+    install -Dm644 "${src_root}/clipz/ui/fonts/OFL.txt" "${pkgdir}/usr/share/licenses/${pkgname}/OFL.txt"
+    install -Dm644 "${src_root}/THIRD_PARTY_NOTICES.md" \
+        "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_NOTICES.md"
 }

@@ -1,4 +1,4 @@
-"""Small runtime bridge for auto-clip events shown by the desktop game overlay."""
+"""What the recorder and the overlay tell each other: auto-clips to announce, and clips to save from the overlay."""
 
 from __future__ import annotations
 
@@ -55,3 +55,20 @@ def read_auto_clip_event() -> dict[str, Any] | None:
     ):
         raise ValueError(f"Invalid auto-clip event data: {path}")
     return event
+
+
+def save_from_overlay(seconds: int | None, opened_at: float | None, *, game: str = "") -> bool:
+    """Save a clip that ends when the overlay was opened, so it shows the play and not the overlay on top of it.
+
+    `seconds` is the length, None for everything the replay buffer holds. `game` names the clip when the caller knows
+    better than the active window, which is the overlay itself right now. False when nothing is being recorded.
+    """
+    from .config import load_config
+    from .recorder import trigger_save_clip
+
+    buffer = float(load_config()["recorder"].get("replay_seconds", 60))
+    covered = max(0.0, time.time() - opened_at) if opened_at else 0.0
+    if covered < 0.5 or covered > buffer - 2.0:  # just opened, or nothing from before is left
+        return trigger_save_clip(seconds=seconds, game_override=game or None)
+    tail = covered + 0.15  # not one picture of the overlay
+    return trigger_save_clip(lookback=tail + (seconds or buffer), tail=tail, game_override=game or None)

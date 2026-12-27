@@ -9,6 +9,9 @@ venv/
 .ruff_cache/
 .coverage
 
+/build/
+/dist/
+/packaging/icons/
 /pkg/
 /src/
 *.pkg.tar.zst
@@ -16,4 +19,3 @@ venv/
 .env
 .env.*
 !.env.example
-*.ico

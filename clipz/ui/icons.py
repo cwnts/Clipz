@@ -6,6 +6,9 @@ from PyQt6 import QtCore, QtGui, QtSvg
 
 # 24x24 viewBox bodies; stroke/fill colors are applied by the wrapper in `_svg`.
 _BODIES: dict[str, str] = {
+    "home": '<path d="M3.5 11L12 3.8 20.5 11"/><path d="M5.8 9.5V20h12.4V9.5"/><path d="M10 20v-5.5h4V20"/>',
+    "clips": '<rect x="2.8" y="6.5" width="14" height="13.5" rx="2.6"/><path d="M7.5 3h10.2a3.5 3.5 0 0 1 3.5 3.5V15"/><path d="M8 10.6v5.3l4.6-2.65z" fill="currentColor"/>',
+    "more": '<path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3.4"/>',
     "library": '<rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/>'
     '<rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/>',
     "settings": '<path d="M4 6h8M16 6h4M4 12h3M11 12h9M4 18h9M17 18h3"/>'
@@ -29,6 +32,7 @@ _BODIES: dict[str, str] = {
     "video": '<rect x="2.5" y="6" width="13" height="12" rx="3"/><path d="M15.5 10.5l6-3v9l-6-3z"/>',
     "check": '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
     "alert": '<path d="M12 3.5l9.5 16.5h-19z"/><path d="M12 10v4.5M12 17.5h.01"/>',
+    "close": '<path d="M5.5 5.5l13 13M18.5 5.5l-13 13"/>',
     "x": '<path d="M6 6l12 12M18 6L6 18"/>',
     "bookmark": '<path d="M6.5 3.5h11v17l-5.5-4-5.5 4z"/>',
     "bell": '<path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.8 2H4.2z"/><path d="M10 21h4"/>',
@@ -43,7 +47,40 @@ _BODIES: dict[str, str] = {
     "volume": '<path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/>',
     "mute": '<path d="M4 9v6h4l5 4V5L8 9z"/><path d="M17 9.5l5 5M22 9.5l-5 5"/>',
     "loop": '<path d="M17 3l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15"/><path d="M7 21l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/>',
+    "info": '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/>',
+    "plus": '<path d="M12 4.5v15M4.5 12h15"/>',
+    "back": '<path d="M20.5 12H4M11 4.5L3.5 12l7.5 7.5"/>',
+    "chevron_left": '<path d="M15 4.5L7.5 12l7.5 7.5"/>',
+    "chevron_right": '<path d="M9 4.5l7.5 7.5L9 19.5"/>',
+    "chevron_down": '<path d="M4.5 9l7.5 7.5L19.5 9"/>',
+    "chevron_up": '<path d="M4.5 15.5L12 8l7.5 7.5"/>',
+    "gear": '<circle cx="12" cy="12" r="3.2"/><path d="M10.2 2.8h3.6l.5 2.7 1.9.8 2.3-1.6 2.5 2.6-1.5 2.2.8 2 2.7.5v3.5l-2.7.5-.8 1.9 1.6 2.3-2.6 2.5-2.2-1.6-2 .8-.5 2.7h-3.6l-.5-2.7-1.9-.8-2.3 1.6-2.5-2.6 1.6-2.2-.9-2-2.7-.5v-3.5l2.7-.5.9-1.9-1.6-2.3 2.5-2.5 2.3 1.6 1.9-.9z"/>',
+    "next": '<path d="M5.5 4.5v15L16 12z" fill="currentColor"/><path d="M19 4.5v15"/>',
+    "previous": '<path d="M18.5 4.5v15L8 12z" fill="currentColor"/><path d="M5 4.5v15"/>',
+    "replay": '<path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M3.5 3.5v5h5"/>',
+    "fullscreen": '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
+    "episodes": '<path d="M7 4h13v10"/><rect x="3" y="8" width="13" height="11.5" rx="1"/>',
+    "external": '<path d="M13.5 4H20v6.5M20 4l-9 9"/><path d="M17.5 13.5V20H4V6.5h6.5"/>',
+    "edit": '<path d="M4 20l1-4.5L16.5 4l3.5 3.5L8.5 19z"/><path d="M14 6.5l3.5 3.5"/>',
+    "clock30": '<path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M3.5 3.5v5h5"/><path d="M12 8v4.5l3 1.8"/>',
+    "back5": '<path d="M4 12.5a8 8 0 1 0 2.4-5.7"/><path d="M3.5 4v5h5"/><path d="M14 9.6h-3.2l-.4 3c.5-.4 1-.5 1.6-.5 1.3 0 2.2.9 2.2 2.1s-1 2.2-2.3 2.2c-.9 0-1.6-.3-2.1-1" stroke-width="1.5"/>',
+    "forward5": '<path d="M20 12.5a8 8 0 1 1-2.4-5.7"/><path d="M20.5 4v5h-5"/><path d="M14 9.6h-3.2l-.4 3c.5-.4 1-.5 1.6-.5 1.3 0 2.2.9 2.2 2.1s-1 2.2-2.3 2.2c-.9 0-1.6-.3-2.1-1" stroke-width="1.5"/>',
+    "windowed": '<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>',
+    "stop": '<rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor"/>',
     "wave": '<path d="M3 12h2M7 8v8M11 5v14M15 9v6M19 7v10M22 12h-1"/>',
+    "text": '<path d="M5 7.5V5h14v2.5M12 5v14M9 19h6"/>',
+    "crop": '<path d="M6.5 2.5v15h15"/><path d="M2.5 6.5h15v15"/>',
+    "export": '<path d="M12 15.5V3.5M7 8l5-5 5 5"/><path d="M5 13v7.5h14V13"/>',
+    "undo": '<path d="M8.5 5L4 9.5 8.5 14"/><path d="M4.5 9.5H15a5 5 0 0 1 0 10h-4"/>',
+    "redo": '<path d="M15.5 5L20 9.5 15.5 14"/><path d="M19.5 9.5H9a5 5 0 0 0 0 10h4"/>',
+    "split": '<path d="M12 3v18"/><path d="M8.5 7H3.5v10h5M15.5 7h5v10h-5"/>',
+    "music": '<path d="M9 17.5V5l11-2v12.5"/><circle cx="6.3" cy="17.5" r="2.7"/><circle cx="17.3" cy="15.5" r="2.7"/>',
+    "copy": '<rect x="8.5" y="8.5" width="12" height="12" rx="2.5"/><path d="M15.5 5.5V5A1.5 1.5 0 0 0 14 3.5H5A1.5 1.5 0 0 0 3.5 5v9A1.5 1.5 0 0 0 5 15.5h.5"/>',
+    "minus": '<path d="M5 12h14"/>',
+    "from_here": '<path d="M5 4.5v15"/><path d="M9.5 12H20M15.5 7.5L20 12l-4.5 4.5"/>',
+    "until_here": '<path d="M19 4.5v15"/><path d="M4 12h10.5M10 7.5l4.5 4.5L10 16.5"/>',
+    "slow": '<circle cx="12" cy="13" r="8"/><path d="M12 8.5V13l-3 2.5M9.5 2.5h5"/>',
+    "session": '<rect x="3.5" y="4.5" width="17" height="11" rx="2.5"/><path d="M6.5 19.5h11"/><path d="M10.5 7.6v4.8l4-2.4z" fill="currentColor" stroke="none"/>',
 }
 
 _cache: dict[tuple[str, str, int, float, float], QtGui.QPixmap] = {}
@@ -62,7 +99,7 @@ def _device_ratio() -> float:
     return max(1.0, float(screen.devicePixelRatio())) if screen else 1.0
 
 
-def pixmap(name: str, color: str = "#a3a3b0", size: int = 20, stroke: float = 1.9) -> QtGui.QPixmap:
+def pixmap(name: str, color: str = "#f4f5f7", size: int = 20, stroke: float = 1.9) -> QtGui.QPixmap:
     ratio = _device_ratio()
     key = (name, color, size, ratio, stroke)
     cached = _cache.get(key)
@@ -83,11 +120,11 @@ def pixmap(name: str, color: str = "#a3a3b0", size: int = 20, stroke: float = 1.
     return result
 
 
-def icon(name: str, color: str = "#a3a3b0", size: int = 20, checked_color: str | None = None) -> QtGui.QIcon:
+def icon(name: str, color: str = "#f4f5f7", size: int = 20, checked_color: str | None = None) -> QtGui.QIcon:
     """A QIcon with a muted disabled variant and, optionally, a distinct checked (selected) color."""
     result = QtGui.QIcon()
     result.addPixmap(pixmap(name, color, size), QtGui.QIcon.Mode.Normal, QtGui.QIcon.State.Off)
-    result.addPixmap(pixmap(name, "#4a4a55", size), QtGui.QIcon.Mode.Disabled, QtGui.QIcon.State.Off)
+    result.addPixmap(pixmap(name, "#5d616a", size), QtGui.QIcon.Mode.Disabled, QtGui.QIcon.State.Off)
     if checked_color:
         result.addPixmap(pixmap(name, checked_color, size), QtGui.QIcon.Mode.Normal, QtGui.QIcon.State.On)
     return result

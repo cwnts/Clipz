@@ -1,4 +1,4 @@
-"""Clipz — Ultra-lightweight local-only clipping software for CachyOS."""
+"""Clipz: a light, local-only game clipper for Windows, macOS and Linux."""
 
-__version__ = "2.0.0"
+__version__ = "3.0.0"
 __app_name__ = "Clipz"

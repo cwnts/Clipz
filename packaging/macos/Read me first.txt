@@ -1,0 +1,18 @@
+Installing Clipz
+
+1. Drag Clipz into the Applications folder and open it from there.
+
+2. The first time, macOS says it could not verify Clipz. That is because Clipz is free software without a paid
+   Apple developer signature. Choose Done, then open System Settings, Privacy & Security, scroll down to
+   "Clipz was blocked" and choose Open Anyway. You only need to do this once per version.
+
+   If you prefer the Terminal, this does the same:
+       xattr -dr com.apple.quarantine /Applications/Clipz.app
+
+3. Clipz asks to record your screen, and your microphone if you use it. Allow it under System Settings,
+   Privacy & Security, Screen & System Audio Recording, then open Clipz again.
+
+After an update macOS may ask for these permissions once more. If Clipz is already in the list but recording
+doesn't start, remove it from the list with the minus button and allow it again.
+
+Everything you record stays on this Mac.

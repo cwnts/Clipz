@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from contextlib import closing
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import data_dir
+from .games import canonical_game, legacy_names
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS clips (
@@ -27,7 +29,10 @@ CREATE TABLE IF NOT EXISTS clips (
     thumbnail_path TEXT DEFAULT '',
     favorite INTEGER NOT NULL DEFAULT 0,
     tags TEXT NOT NULL DEFAULT '',
-    notes TEXT NOT NULL DEFAULT ''
+    notes TEXT NOT NULL DEFAULT '',
+    viewed_at REAL NOT NULL DEFAULT 0,
+    marks TEXT NOT NULL DEFAULT '',
+    edit TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS bookmarks (
@@ -41,6 +46,13 @@ CREATE INDEX IF NOT EXISTS idx_clips_game ON clips(game);
 CREATE INDEX IF NOT EXISTS idx_clips_created ON clips(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_clips_favorite ON clips(favorite);
 """
+
+# Columns that came after version 2.0, with what a library made before them gets.
+_ADDED = {
+    "viewed_at": "REAL NOT NULL DEFAULT 0",
+    "marks": "TEXT NOT NULL DEFAULT ''",  # the plays inside the clip: [[seconds, label], …]
+    "edit": "TEXT NOT NULL DEFAULT ''",  # an edit that is not finished yet, see clipz.edit
+}
 
 
 class ClipDatabase:
@@ -59,6 +71,33 @@ class ClipDatabase:
     def _init_db(self) -> None:
         with closing(self._connect()) as conn, conn:
             conn.executescript(SCHEMA_SQL)
+            self._upgrade(conn)
+
+    @staticmethod
+    def _upgrade(conn: sqlite3.Connection) -> None:
+        """Bring a library made by an older version up to date. Does nothing once it is."""
+
+        def missing() -> list[str]:
+            present = {str(row["name"]) for row in conn.execute("PRAGMA table_info(clips)")}
+            return [column for column in _ADDED if column not in present]
+
+        old_names = legacy_names()
+        marks = ",".join("?" * len(old_names))
+        renamed = [
+            table
+            for table in ("clips", "bookmarks")
+            if conn.execute(f"SELECT 1 FROM {table} WHERE lower(game) IN ({marks}) LIMIT 1", list(old_names)).fetchone()
+        ]
+        if not renamed and not missing():
+            return
+        conn.execute("BEGIN IMMEDIATE")  # the app and the background engine may both get here first
+        for column in missing():
+            conn.execute(f"ALTER TABLE clips ADD COLUMN {column} {_ADDED[column]}")
+            if column == "viewed_at":
+                conn.execute("UPDATE clips SET viewed_at = created_at")  # only clips saved from now on are "New"
+        for table in renamed:
+            for old, new in old_names.items():
+                conn.execute(f"UPDATE {table} SET game = ? WHERE lower(game) = ?", (new, old))
 
     def add_clip(
         self,
@@ -73,8 +112,12 @@ class ClipDatabase:
         audio_tracks: int = 1,
         thumbnail_path: str = "",
         created_at: float | None = None,
+        viewed_at: float = 0.0,
+        marks: list[tuple[float, str]] | None = None,
     ) -> int:
+        """`marks` are the plays inside the clip: how many seconds into it, and what happened."""
         ts = created_at if created_at is not None else time.time()
+        game = canonical_game(game)
         resolved = str(filepath.resolve())
         with closing(self._connect()) as conn, conn:
             cur = conn.execute(
@@ -82,8 +125,8 @@ class ClipDatabase:
                 INSERT INTO clips (
                     filepath, filename, game, trigger_type, created_at,
                     duration_sec, size_bytes, width, height, fps,
-                    audio_tracks, thumbnail_path
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    audio_tracks, thumbnail_path, viewed_at, marks
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(filepath) DO UPDATE SET
                     filename=excluded.filename,
                     game=excluded.game,
@@ -109,6 +152,8 @@ class ClipDatabase:
                     fps,
                     audio_tracks,
                     thumbnail_path,
+                    viewed_at,
+                    json.dumps([[round(float(at), 2), str(label)] for at, label in marks]) if marks else "",
                 ),
             )
             if cur.lastrowid:
@@ -163,6 +208,8 @@ class ClipDatabase:
         tags: str | None = None,
         notes: str | None = None,
         thumbnail_path: str | None = None,
+        viewed_at: float | None = None,
+        edit: str | None = None,
     ) -> bool:
         updates: list[str] = []
         params: list[Any] = []
@@ -171,7 +218,7 @@ class ClipDatabase:
             params.extend([str(filepath.resolve()), filepath.name])
         if game is not None:
             updates.append("game = ?")
-            params.append(game)
+            params.append(canonical_game(game))
         if favorite is not None:
             updates.append("favorite = ?")
             params.append(1 if favorite else 0)
@@ -184,6 +231,12 @@ class ClipDatabase:
         if thumbnail_path is not None:
             updates.append("thumbnail_path = ?")
             params.append(thumbnail_path)
+        if viewed_at is not None:
+            updates.append("viewed_at = ?")
+            params.append(viewed_at)
+        if edit is not None:
+            updates.append("edit = ?")
+            params.append(edit)
         if not updates:
             return False
         params.append(clip_id)
@@ -235,7 +288,7 @@ class ClipDatabase:
         with closing(self._connect()) as conn, conn:
             cur = conn.execute(
                 "INSERT INTO bookmarks (created_at, game, label) VALUES (?, ?, ?)",
-                (time.time(), game, label),
+                (time.time(), canonical_game(game), label),
             )
             return int(cur.lastrowid or 0)
 

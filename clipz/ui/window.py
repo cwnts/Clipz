@@ -1,4 +1,4 @@
-"""Main application window: navigation, replay-buffer control, library, settings and tray."""
+"""Main application window: brings together the library, the player, settings, the overlay and the tray."""
 
 from __future__ import annotations
 
@@ -10,14 +10,17 @@ from typing import Any, Callable
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
-from .. import __version__, autostart, daemon, integrations
+from .. import autostart, catalog, daemon, integrations
 from ..config import expand_path, load_config, save_config
 from ..db import ClipDatabase
+from ..edit import Edit, Output
 from ..detector import detect_active_context
 from ..doctor import run_doctor
+from ..games import canonical_game
+from ..games_live.screen import forget_unused
 from ..global_shortcuts import HOTKEY_LABELS, GlobalHotkeys
 from ..namer import sanitize_segment
-from ..overlay import read_auto_clip_event
+from ..overlay import read_auto_clip_event, save_from_overlay
 from ..recorder import (
     read_recorder_log_tail,
     recorder_unavailable_reason,
@@ -25,25 +28,22 @@ from ..recorder import (
     toggle_regular_recording,
     trigger_save_clip,
 )
-from ..tools import (
-    compress_for_target_size,
-    enforce_storage_quota,
-    export_gif,
-    extract_frame,
-    generate_thumbnail,
-    probe_media,
-    process_audio_tracks,
-    remove_segment,
-    trim_clip,
-)
-from . import icons
+from ..sysinfo import IS_MACOS
+from ..tools import enforce_storage_quota, extract_frame, generate_thumbnail, probe_media
+from . import motion
+from .art import ArtStore
 from .diagnostics_page import DiagnosticsPage
 from .editor_page import EditorPage
-from .library_page import LibraryPage
+from .exporting import ExportJob
+from .gameart import GameArt
+from .library_page import LibraryPage, Readiness
+from .marks import key_text
+from .overlay_session import recording_since
 from .overlay_window import GameOverlay
 from .settings_page import SHORTCUT_LABELS, SettingsPage
-from .status import describe_autoclip, describe_hotkeys, describe_recorder, live_report
-from .widgets import StatusDot, Toast, repolish
+from .shell import Shell, fade_in
+from .status import describe_autoclip, describe_hotkeys, describe_recorder, format_span, live_report, playing
+from .widgets import Toast, quiet_focus
 
 Qt = QtCore.Qt
 
@@ -76,7 +76,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
         self.setWindowTitle("Clipz")
         self.setWindowIcon(app_icon)
         self.resize(1360, 860)
-        self.setMinimumSize(1100, 680)
+        self.setMinimumSize(980, 640)
         self._ui_settings = QtCore.QSettings("Clipz", "Clipz")
         geometry = self._ui_settings.value("geometry")
         if isinstance(geometry, QtCore.QByteArray):
@@ -84,29 +84,36 @@ class ClipzWindow(QtWidgets.QMainWindow):
 
         self.cfg = load_config()
         self.db = ClipDatabase()
-        self._filter = "all"
-        self._search = ""
+        self.art = ArtStore(self)
+        self.games = GameArt(self)
         self.selected_id: int | None = None
         self._workers: list[TaskWorker] = []
+        self._export_job: ExportJob | None = None
         self._daemon_proc: subprocess.Popen[bytes] | None = None
         self._spawn_time = 0.0
         self._daemon_busy = False
         self._status: dict[str, Any] | None = None
         self._starting = False
         self._fingerprint: tuple[int, int, int] | None = None
-        self._doctor_text = "Running checks…"
+        self._doctor_text = "Running checks"
         self._force_quit = False
         self._quitting = False
         self._tray_hint_shown = False
+        self._was_maximized = False
         self._overlay_last_timestamp = time.time()
         self.shortcuts: list[QtGui.QShortcut] = []
         self.tray: QtWidgets.QSystemTrayIcon | None = None
 
         self._build_ui()
         self.toast = Toast(self.centralWidget())
-        self.overlay_window = GameOverlay()
-        self.overlay_window.action_requested.connect(self._handle_overlay_action)
-        self.overlay_window.set_corner(str(self.cfg["overlay"]["corner"]))
+        self.overlay = GameOverlay(self.art, self.games, self)
+        self.overlay.action_requested.connect(self._on_overlay_action)
+        self.overlay.clip_requested.connect(self._on_overlay_clip)
+        self.overlay.clip_watched.connect(self._mark_seen)
+        self.overlay.list_toggled.connect(self._toggle_favorite)
+        self.overlay.opened.connect(self._sync_live)
+        self.overlay.closed.connect(self._sync_live)
+        self._apply_options()
 
         self.hotkeys = GlobalHotkeys(self)
         self.hotkeys.activated.connect(self._run_action)
@@ -117,11 +124,12 @@ class ClipzWindow(QtWidgets.QMainWindow):
         self.settings_page.refresh_games()
         self._build_shortcuts()
         self._apply_hotkeys()
+        self.games.look_up(self.cfg.get("autoclip", {}).get("extra_steam_libraries", []))
         self._reload_library()
         self._tick()
         self._refresh_diagnostics(rerun=True)
-        if self.cfg["overlay"]["show_on_start"]:
-            self.overlay_window.show_on_start()
+        quiet_focus(self.centralWidget())
+        self.stack.setFocus()
 
         self._tick_timer = QtCore.QTimer(self)
         self._tick_timer.timeout.connect(self._tick)
@@ -135,172 +143,94 @@ class ClipzWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------ UI construction
 
     def _build_ui(self) -> None:
-        root = QtWidgets.QWidget()
-        self.setCentralWidget(root)
-        layout = QtWidgets.QHBoxLayout(root)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        layout.addWidget(self._build_sidebar())
-
-        self.stack = QtWidgets.QStackedWidget()
-        self.library_page = LibraryPage()
-        self.editor_page = EditorPage()
-        self.settings_page = SettingsPage()
+        self.shell = Shell(self.app_icon, self.games)
+        self.setCentralWidget(self.shell)
+        self.stack = self.shell.stack
+        self.library_page = LibraryPage(self.art, self.games)
+        self.editor_page = EditorPage(self.art, self.games)
+        self.settings_page = SettingsPage(self.games)
+        self.settings_page.clips_of = lambda game: self.library_page.library.of_game(game)
         self.diagnostics_page = DiagnosticsPage()
-        self.stack.addWidget(self.library_page)
-        self.stack.addWidget(self.editor_page)
-        self.stack.addWidget(self.settings_page)
-        self.stack.addWidget(self.diagnostics_page)
-        layout.addWidget(self.stack, 1)
+        for page in (self.library_page, self.editor_page, self.settings_page, self.diagnostics_page):
+            self.stack.addWidget(page)
+
+        rail = self.shell.rail
+        rail.place_requested.connect(self._go)
+        rail.settings_requested.connect(lambda: self._show_page(_PAGE_SETTINGS))
+
+        strip = self.shell.strip
+        strip.action_requested.connect(self._run_action)
+        strip.start_requested.connect(self._start_daemon)
+        strip.quality_requested.connect(lambda: self._open_settings_section("capture"))
+        strip.search_changed.connect(self._on_search)
+        strip.state.clicked.connect(self._toggle_status_panel)
+
+        panel = self.shell.status_panel
+        panel.replay_toggled.connect(self._toggle_daemon)
+        panel.hotkeys_requested.connect(self._on_panel_hotkeys)
+        panel.settings_requested.connect(self._open_settings_section)
+        panel.screenshot_requested.connect(self._take_screenshot)
+        panel.folder_requested.connect(self._open_clips_folder)
+        panel.diagnostics_requested.connect(lambda: self._show_page(_PAGE_DIAGNOSTICS))
 
         page = self.library_page
-        page.search_changed.connect(self._on_search)
-        page.filter_changed.connect(self._on_filter)
-        page.refresh_requested.connect(self._manual_refresh)
-        page.folder_requested.connect(self._open_clips_folder)
-        page.save_requested.connect(lambda: self._save_clip(None))
-        page.clip_selected.connect(lambda clip: self._open_in_editor(clip, autoplay=True))
+        page.play_requested.connect(self._play)
+        page.trim_requested.connect(self._edit)
+        page.favorite_toggled.connect(self._toggle_favorite)
+        page.delete_requested.connect(self._delete_selected)
         page.clip_context.connect(self._clip_context_menu)
+        page.save_requested.connect(lambda: self._save_clip(None))
+        page.start_requested.connect(self._start_daemon)
+        page.hotkeys_requested.connect(self._turn_on_hotkeys)
+        page.rules_requested.connect(lambda game: self._open_settings_section(f"game:{game}"))
+        page.hotkeys_declined.connect(self._decline_hotkeys)
+        page.search_cleared.connect(strip.close_search)
+        page.place_changed.connect(lambda _place: self._sync_rail())
+
         editor = self.editor_page
         editor.back_requested.connect(lambda: self._show_page(_PAGE_LIBRARY))
-        editor.clip_chosen.connect(self._open_clip_id)
+        editor.neighbour_requested.connect(self._open_neighbour)
+        editor.fullscreen_requested.connect(self._set_fullscreen)
         editor.external_play_requested.connect(self._play_external)
         editor.favorite_requested.connect(self._toggle_favorite)
         editor.folder_requested.connect(self._show_in_folder)
         editor.delete_requested.connect(self._delete_selected)
-        editor.trim_requested.connect(self._do_trim)
-        editor.cut_requested.connect(self._do_cut)
-        editor.compress_requested.connect(self._do_compress)
-        editor.gif_requested.connect(self._do_gif)
-        editor.frame_requested.connect(self._do_frame)
-        editor.audio_requested.connect(self._do_audio)
+        editor.clip_chosen.connect(self._play)
+        editor.edit_changed.connect(lambda clip_id, edit: self.db.update_clip(clip_id, edit=edit))
+        editor.export_requested.connect(self._export)
+        editor.export_stop_requested.connect(self._stop_export)
+        editor.frame_requested.connect(self._save_frame)
+        editor.picture_requested.connect(self._save_picture)
         editor.tags_requested.connect(self._save_tags)
         editor.rename_requested.connect(self._rename_clip)
         editor.open_export_requested.connect(self._open_export)
         editor.export_folder_requested.connect(self._show_export_in_folder)
+        editor.copy_export_requested.connect(self._copy_export)
 
         self.settings_page.save_requested.connect(self._save_settings)
         self.settings_page.cleanup_requested.connect(self._run_cleanup)
         self.settings_page.notify.connect(self._notify)
+        self.settings_page.diagnostics_requested.connect(lambda: self._show_page(_PAGE_DIAGNOSTICS))
         self.diagnostics_page.rerun_requested.connect(lambda: self._refresh_diagnostics(rerun=True))
-
-    def _build_sidebar(self) -> QtWidgets.QFrame:
-        sidebar = QtWidgets.QFrame()
-        sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(248)
-        column = QtWidgets.QVBoxLayout(sidebar)
-        column.setContentsMargins(18, 22, 18, 18)
-        column.setSpacing(10)
-
-        brand = QtWidgets.QHBoxLayout()
-        brand.setSpacing(10)
-        logo = QtWidgets.QLabel()
-        logo.setPixmap(self.app_icon.pixmap(QtCore.QSize(34, 34)))
-        titles = QtWidgets.QVBoxLayout()
-        titles.setSpacing(0)
-        name = QtWidgets.QLabel("Clipz")
-        name.setObjectName("brandTitle")
-        version = QtWidgets.QLabel(f"v{__version__} · 100% local")
-        version.setObjectName("brandVersion")
-        titles.addWidget(name)
-        titles.addWidget(version)
-        brand.addWidget(logo)
-        brand.addLayout(titles)
-        brand.addStretch()
-        column.addLayout(brand)
-        column.addSpacing(10)
-
-        status = QtWidgets.QFrame()
-        status.setObjectName("sideStatus")
-        status_layout = QtWidgets.QVBoxLayout(status)
-        status_layout.setContentsMargins(14, 12, 14, 12)
-        status_layout.setSpacing(4)
-        status_head = QtWidgets.QHBoxLayout()
-        status_head.setSpacing(4)
-        self.side_dot = StatusDot(9)
-        self.side_title = QtWidgets.QLabel("Replay buffer")
-        self.side_title.setObjectName("sideStatusTitle")
-        status_head.addWidget(self.side_dot)
-        status_head.addWidget(self.side_title, 1)
-        self.side_detail = QtWidgets.QLabel("")
-        self.side_detail.setObjectName("sideStatusDetail")
-        self.side_detail.setWordWrap(True)
-        self.side_detail.setMinimumHeight(30)
-        self.side_detail.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-        self.btn_daemon = QtWidgets.QPushButton("Start replay buffer")
-        self.btn_daemon.setProperty("primary", "true")
-        self.btn_daemon.clicked.connect(self._toggle_daemon)
-        status_layout.addLayout(status_head)
-        status_layout.addWidget(self.side_detail)
-        status_layout.addSpacing(4)
-        status_layout.addWidget(self.btn_daemon)
-        column.addWidget(status)
-        column.addSpacing(8)
-
-        self.nav_group = QtWidgets.QButtonGroup(self)
-        self.nav_group.setExclusive(True)
-        for index, (label, glyph) in enumerate(
-            (("Library", "library"), ("Editor", "scissors"), ("Settings", "settings"), ("Diagnostics", "pulse"))
-        ):
-            button = QtWidgets.QPushButton(label)
-            button.setObjectName("navButton")
-            button.setCheckable(True)
-            button.setChecked(index == 0)
-            button.setIcon(icons.icon(glyph, "#a3a3b0", 19, "#ffffff"))
-            button.setIconSize(QtCore.QSize(19, 19))
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.nav_group.addButton(button, index)
-            button.clicked.connect(lambda _checked=False, i=index: self._show_page(i))
-            column.addWidget(button)
-
-        column.addStretch()
-        caption = QtWidgets.QLabel("QUICK ACTIONS")
-        caption.setObjectName("sectionCaption")
-        column.addWidget(caption)
-        save = QtWidgets.QPushButton("  Save replay")
-        save.setProperty("primary", "true")
-        save.setIcon(icons.icon("save", "#ffffff", 18))
-        save.setIconSize(QtCore.QSize(18, 18))
-        save.setMinimumHeight(40)
-        save.clicked.connect(lambda: self._save_clip(None))
-        column.addWidget(save)
-        row = QtWidgets.QHBoxLayout()
-        row.setSpacing(8)
-        last30 = QtWidgets.QPushButton("Last 30s")
-        last30.clicked.connect(lambda: self._save_clip(30))
-        shot = QtWidgets.QPushButton("  Shot")
-        shot.setIcon(icons.icon("camera", "#a3a3b0", 16))
-        shot.setIconSize(QtCore.QSize(16, 16))
-        shot.clicked.connect(self._take_screenshot)
-        row.addWidget(last30, 1)
-        row.addWidget(shot, 1)
-        column.addLayout(row)
-        bar = QtWidgets.QPushButton("  Game bar")
-        bar.setProperty("ghost", "true")
-        bar.setIcon(icons.icon("gamepad", "#a3a3b0", 18))
-        bar.setIconSize(QtCore.QSize(18, 18))
-        bar.clicked.connect(self._toggle_overlay)
-        column.addWidget(bar)
-        return sidebar
 
     def _build_tray(self) -> None:
         if not QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
             return
         self.tray = QtWidgets.QSystemTrayIcon(self.app_icon, self)
-        self.tray.setToolTip("Clipz — local game clipper")
+        self.tray.setToolTip("Clipz")
         menu = QtWidgets.QMenu()
         menu.addAction("Open Clipz", self.show_window)
         menu.addSeparator()
-        self.tray_status = menu.addAction("Replay buffer: stopped")
+        self.tray_status = menu.addAction("Replay buffer: off")
         self.tray_status.setEnabled(False)
-        self.tray_toggle = menu.addAction("Start replay buffer", self._toggle_daemon)
+        self.tray_toggle = menu.addAction("Turn on the replay buffer", self._toggle_daemon)
         menu.addSeparator()
-        menu.addAction("Save replay", lambda: self._save_clip(None))
-        menu.addAction("Save last 30 seconds", lambda: self._save_clip(30))
-        menu.addAction("Take screenshot", self._take_screenshot)
-        menu.addAction("Toggle continuous recording", self._toggle_recording_shortcut)
-        menu.addAction("Drop bookmark", self._drop_bookmark)
-        menu.addAction("Toggle game bar", self._toggle_overlay)
+        menu.addAction("Save clip", lambda: self._save_clip(None))
+        menu.addAction("Save the last 30 seconds", lambda: self._save_clip(30))
+        menu.addAction("Take a screenshot", self._take_screenshot)
+        menu.addAction("Start or stop recording", self._toggle_recording_shortcut)
+        menu.addAction("Add a bookmark", self._drop_bookmark)
+        menu.addAction("Open the overlay", self._toggle_overlay)
         menu.addSeparator()
         menu.addAction("Quit Clipz", self._quit_app)
         self._tray_menu = menu
@@ -310,8 +240,14 @@ class ClipzWindow(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------------------ small helpers
 
-    def _notify(self, message: str, kind: str = "info", duration_ms: int = 3800) -> None:
+    def _notify(self, message: str, kind: str = "info", duration_ms: int = 3800, action: str = "") -> None:
+        """Say what happened: in the window, and over the game when that is what the player is looking at.
+
+        `action` is the hotkey action this answers, so that the message over the game can show its key.
+        """
         self.toast.show_message(message, kind, duration_ms)
+        if not self.isActiveWindow():
+            self.overlay.notify(message, kind, action=action)
 
     def _warn(self, title: str, message: str) -> None:
         QtWidgets.QMessageBox.warning(self, title, message)
@@ -331,31 +267,127 @@ class ClipzWindow(QtWidgets.QMainWindow):
                 self._workers.remove(worker)
             worker.deleteLater()
 
-        def _ok(result: Any) -> None:
-            _cleanup()
-            on_done(result)
-
         def _err(message: str) -> None:
-            _cleanup()
             if on_error is not None:
                 on_error(message)
             else:
                 self._warn("Clipz", message)
 
-        worker.succeeded.connect(_ok)
+        worker.succeeded.connect(on_done)
         worker.failed.connect(_err)
+        # Only now has the thread ended. The two signals above are sent from inside it, and Qt aborts the whole
+        # program when a thread is deleted that still runs.
+        worker.finished.connect(_cleanup)
         worker.start()
 
     def _show_page(self, index: int) -> None:
+        if index != _PAGE_EDITOR and self.isFullScreen():
+            self._set_fullscreen(False)
+        self.shell.status_panel.dismiss()
+        moved = index != self.stack.currentIndex()
         self.stack.setCurrentIndex(index)
-        button = self.nav_group.button(index)
-        if button:
-            button.setChecked(True)
+        self._sync_rail()
+        self._sync_live()
+        if moved and index != _PAGE_EDITOR and self.isVisible():
+            fade_in(self.stack.currentWidget())
         if index == _PAGE_DIAGNOSTICS:
             self._refresh_diagnostics(rerun=True)
+        elif index == _PAGE_EDITOR:
+            self.editor_page.setFocus()
+
+    def _sync_rail(self) -> None:
+        """Mark where we are. The player belongs to the place it was opened from."""
+        index = self.stack.currentIndex()
+        in_library = index in (_PAGE_LIBRARY, _PAGE_EDITOR)
+        self.shell.rail.set_place(self.library_page.place if in_library else "settings")
+
+    def _go(self, place: str) -> None:
+        """Home, Clips, Favorites or one game."""
+        here = self.stack.currentIndex() == _PAGE_LIBRARY and self.library_page.place == place
+        self.shell.strip.close_search()
+        if here:
+            self.library_page.scroll_to_top()
+            return
+        self.library_page.show_place(place)
+        self._show_page(_PAGE_LIBRARY)
+
+    def _toggle_status_panel(self) -> None:
+        panel = self.shell.status_panel
+        if panel.isVisible():
+            panel.dismiss()
+        else:
+            panel.open_under(self.shell.strip.state)
+
+    def _open_settings_section(self, section: str) -> None:
+        """`section` is one of the settings' topics, or "game:<name>" for the auto-clipping rules of one game."""
+        self._show_page(_PAGE_SETTINGS)
+        if section == "autoclip" and playing(self._status):
+            section = f"game:{playing(self._status)}"
+        if section.startswith("game:"):
+            self.settings_page.show_game(section[5:])
+        else:
+            self.settings_page.show_section(section)
+
+    def _sync_live(self) -> None:
+        """Moving previews and new artwork only while somebody is looking."""
+        shown = self.isVisible() and not self.isMinimized()
+        live = shown and self.isActiveWindow()
+        self.art.set_active(shown or self.overlay.is_open())
+        in_library = self.stack.currentIndex() == _PAGE_LIBRARY
+        self.library_page.set_live(live and in_library)
+
+    def changeEvent(self, event: QtCore.QEvent) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() in (QtCore.QEvent.Type.ActivationChange, QtCore.QEvent.Type.WindowStateChange):
+            if hasattr(self, "overlay"):
+                self._sync_live()
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._sync_live()
+
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:  # noqa: N802
+        super().hideEvent(event)
+        self._sync_live()
+
+    def _set_fullscreen(self, on: bool) -> None:
+        if on == self.isFullScreen():
+            return
+        if on:
+            self._was_maximized = self.isMaximized()
+            self.showFullScreen()
+        elif self._was_maximized:
+            self.showMaximized()
+        else:
+            self.showNormal()
+        self.shell.set_bare(on)
+        self.editor_page.set_fullscreen(on)
+
+    def _apply_options(self) -> None:
+        """Everything in the settings that only concerns this window and the overlay."""
+        options = self.cfg.get("ui", {})
+        motion.set_enabled(bool(options.get("animations", True)) and not motion.system_prefers_less())
+        self.library_page.set_previews(bool(options.get("previews", True)))
+        self.editor_page.autoplay_next = bool(options.get("autoplay_next", True))
+        self.overlay.set_config(self.cfg)
+        strip = self.shell.strip
+        strip.set_keys(self.cfg.get("shortcuts", {}))
+        strip.set_quality(self._quality_text())
+
+    def _quality_text(self) -> str:
+        """What a new clip will look like, such as "1080p, 60 fps"."""
+        recorder = self.cfg["recorder"]
+        height = str(recorder.get("resolution", "0x0")).lower().partition("x")[2]
+        lines = int(height) if height.isdigit() else 0
+        if not lines:  # as large as the screen
+            screen = QtGui.QGuiApplication.primaryScreen()
+            size = screen.size() * screen.devicePixelRatio() if screen else QtCore.QSize(0, 0)
+            lines = min(size.width(), size.height())
+        return f"{lines}p, {recorder.get('fps', 60)} fps" if lines else f"{recorder.get('fps', 60)} fps"
 
     def show_window(self) -> None:
-        self.showNormal()
+        if self.isMinimized() or not self.isVisible():
+            self.showNormal()
         self.raise_()
         self.activateWindow()
 
@@ -396,7 +428,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
         configured = self.cfg.get("shortcuts", {})
         for action, callback in self._action_map().items():
             _register(str(configured.get(action, "")).strip(), callback)
-        _register("Ctrl+F", lambda: (self._show_page(_PAGE_LIBRARY), self.library_page.search.setFocus()))
+        _register("Ctrl+F", self._start_search)
         _register("F5", self._manual_refresh)
         _register("Esc", self._escape)
 
@@ -418,20 +450,77 @@ class ClipzWindow(QtWidgets.QMainWindow):
     def _hotkey_lines(self) -> list[str]:
         lines = [self.hotkeys.summary()]
         for action, label in SHORTCUT_LABELS.items():
-            sequence = str(self.cfg.get("shortcuts", {}).get(action, "")) or "(not set)"
+            sequence = key_text(str(self.cfg.get("shortcuts", {}).get(action, ""))) or "(not set)"
             state = self.hotkeys.states.get(action)
             status = f"{state.status}: {state.detail}" if state and state.detail else (state.status if state else "in-app")
             lines.append(f"{label:<30} {sequence:<18} {status}")
         return lines
 
-    def _toggle_overlay(self) -> None:
-        self.overlay_window.toggle()
+    def _turn_on_hotkeys(self) -> None:
+        """One click from "only works in Clipz" to "works inside games"."""
+        self.cfg["shortcuts"]["global_enabled"] = True
+        try:
+            save_config(self.cfg)
+        except OSError as exc:
+            self._warn("Couldn't save settings", str(exc))
+            return
+        if self.settings_page.is_dirty():
+            self.settings_page.s_global.setChecked(True)
+        else:
+            self.settings_page.load(self.cfg)
+        self._apply_hotkeys()
+        self._apply_options()
+        self._update_status_widgets()
+        states = self.hotkeys.states.values()
+        problems = [state.detail for state in states if state.status in {"conflict", "error"}]
+        if problems:
+            self._notify(problems[0], "error", 8000)
+        elif any(state.status == "active" for state in states):
+            self._notify("Your hotkeys now work inside games.", "success")
+        else:  # the desktop still wants a confirmation, or cannot do it at all
+            self._notify(self.hotkeys.summary(), "info", 8000)
 
-    def _handle_overlay_action(self, action: str) -> None:
-        if action == "save":
-            self._save_clip(None)
+    def _decline_hotkeys(self) -> None:
+        self._ui_settings.setValue("hotkey_offer_declined", True)
+        self._update_status_widgets()
+
+    def _on_panel_hotkeys(self) -> None:
+        if self.cfg["shortcuts"].get("global_enabled"):
+            self._open_settings_section("shortcuts")
+        else:
+            self._turn_on_hotkeys()
+
+    def _toggle_overlay(self) -> None:
+        self.overlay.toggle()
+
+    def _on_overlay_action(self, action: str) -> None:
+        if action in {"save", "save_30s"}:
+            self._save_from_overlay(30 if action == "save_30s" else None)
         elif action == "screenshot":
-            self._take_screenshot()
+            self.overlay.prepare_screenshot(self._take_screenshot)
+        elif action == "toggle_replay":
+            self._toggle_daemon()
+        elif action in {"open_app", "open_clips", "open_settings"}:
+            self.overlay.dismiss()
+            if action == "open_settings":
+                self._show_page(_PAGE_SETTINGS)
+            elif action == "open_clips":
+                self._go("clips")
+            self.show_window()
+        else:
+            self._run_action(action)
+
+    def _on_overlay_clip(self, clip: dict[str, Any]) -> None:
+        self.overlay.dismiss()
+        self.show_window()
+        self._play(clip)
+
+    def _save_from_overlay(self, seconds: int | None) -> None:
+        """The clip should end when the overlay opened, not show the overlay itself."""
+        if save_from_overlay(seconds, self.overlay.opened_at, game=self.overlay.current_game()):
+            self._notify("Saving your clip", action="save_30s" if seconds == 30 else "save_clip")
+        else:
+            self._notify("The replay buffer is off. Turn it on first.", "error", 5000)
 
     def _poll_overlay_event(self) -> None:
         if not self.cfg.get("overlay", {}).get("show_auto_clip_events", True):
@@ -446,38 +535,48 @@ class ClipzWindow(QtWidgets.QMainWindow):
         if timestamp <= self._overlay_last_timestamp:
             return
         self._overlay_last_timestamp = timestamp
-        self.overlay_window.show_auto_clip_event(str(event.get("game", "")), str(event.get("label", "Highlight")))
+        self.overlay.show_auto_clip_event(str(event.get("game", "")), str(event.get("label", "Highlight")))
 
     def _save_clip(self, seconds: int | None) -> None:
-        if not trigger_save_clip(trigger="Manual", seconds=seconds):
-            self._notify("The replay buffer isn't running. Start it from the sidebar first.", "error", 5000)
+        if self.overlay.is_open():
+            self._save_from_overlay(seconds)
             return
-        self._notify("Saving your replay…")
+        if not trigger_save_clip(trigger="Manual", seconds=seconds):
+            self._notify("The replay buffer is off. Turn it on first.", "error", 5000)
+            return
+        self._notify("Saving your clip", action="save_30s" if seconds == 30 else "save_clip")
 
     def _take_screenshot(self) -> None:
-        self._notify("Capturing screenshot…")
         self._run_task(
             lambda: take_screenshot(self.cfg),
-            lambda path: self._notify(f"Screenshot saved · {path.name}", "success"),
+            lambda path: self._notify("Screenshot saved", "success", action="screenshot"),
             on_error=lambda message: self._notify(f"Screenshot failed: {message[:160]}", "error", 6000),
         )
 
     def _drop_bookmark(self) -> None:
-        def work() -> tuple[int, str]:
-            context = detect_active_context(self.cfg)
-            return self.db.add_bookmark(context.game_name, "Highlight"), context.game_name
+        # With the overlay open, the window in front is Clipz itself.
+        playing = self.overlay.current_game() if self.overlay.is_open() else ""
+
+        def work() -> str:
+            game = playing or detect_active_context(self.cfg).game_name
+            self.db.add_bookmark(game, "Highlight")
+            return canonical_game(game)
+
+        def done(game: str) -> None:
+            self.overlay.set_bookmarks(self.db.list_bookmarks(limit=200))
+            self._notify(f"Bookmark added in {game}", "success", action="bookmark")
 
         self._run_task(
             work,
-            lambda result: self._notify(f"Bookmark #{result[0]} saved · {result[1]}", "success"),
-            on_error=lambda message: self._notify(f"Couldn't save bookmark: {message[:160]}", "error", 6000),
+            done,
+            on_error=lambda message: self._notify(f"Couldn't add a bookmark: {message[:160]}", "error", 6000),
         )
 
     def _toggle_recording_shortcut(self) -> None:
         if toggle_regular_recording():
-            self._notify("Continuous recording toggled", "success")
+            self._notify("Recording started or stopped", "success", action="toggle_recording")
         else:
-            self._notify("Start the replay buffer before toggling recording.", "error", 5000)
+            self._notify("The replay buffer is off. Turn it on first.", "error", 5000)
 
     # ------------------------------------------------------------------ games
 
@@ -490,7 +589,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
         def done(written: list[Any]) -> None:
             if written:
                 names = ", ".join(status.name for status, _path in written)
-                self._notify(f"Auto-clipping set up for {names}. Restart the game once to apply it.", "success", 7000)
+                self._notify(f"Auto-clipping is set up for {names}. Restart the game once to use it.", "success", 7000)
                 self.settings_page.refresh_games()
 
         self._run_task(lambda: integrations.ensure_all(cfg), done, on_error=lambda _m: None)
@@ -522,11 +621,11 @@ class ClipzWindow(QtWidgets.QMainWindow):
         try:
             self._daemon_proc = daemon.spawn_daemon()
         except OSError as exc:
-            self._notify(f"Couldn't start the replay buffer: {exc}", "error", 6000)
+            self._notify(f"The replay buffer could not start: {exc}", "error", 6000)
             return
         self._spawn_time = time.monotonic()
         self._starting = True
-        self._notify("Starting the replay buffer…")
+        self._notify("Turning on the replay buffer")
         self._update_status_widgets()
 
     def _stop_daemon(self) -> None:
@@ -541,14 +640,14 @@ class ClipzWindow(QtWidgets.QMainWindow):
             if previous is not None:
                 previous.poll()
             if stopped:
-                self._notify("Replay buffer stopped")
+                self._notify("The replay buffer is off")
             else:
-                self._notify("Couldn't stop the replay buffer. Check Diagnostics.", "error", 6000)
+                self._notify("The replay buffer did not turn off. See Diagnostics for details.", "error", 6000)
             self._tick()
 
         def failed(message: str) -> None:
             self._daemon_busy = False
-            self._notify(f"Couldn't stop the replay buffer: {message[:160]}", "error", 6000)
+            self._notify(f"The replay buffer did not turn off: {message[:160]}", "error", 6000)
             self._tick()
 
         self._run_task(daemon.stop_daemon, done, on_error=failed)
@@ -568,11 +667,11 @@ class ClipzWindow(QtWidgets.QMainWindow):
             self._daemon_busy = False
             self._daemon_proc = None
             if result == "stuck":
-                self._notify("Couldn't stop the replay buffer to apply your settings. Check Diagnostics.", "error", 7000)
+                self._notify("The replay buffer could not restart with your settings. See Diagnostics for details.", "error", 7000)
             elif result == "stopped":
                 self._start_daemon()
             else:
-                self._notify("Replay buffer restarted with your new settings", "success")
+                self._notify("The replay buffer is running with your new settings", "success")
 
         def failed(message: str) -> None:
             self._daemon_busy = False
@@ -597,34 +696,45 @@ class ClipzWindow(QtWidgets.QMainWindow):
         self._status = status
         self._starting = starting
         self._update_status_widgets()
+        since = recording_since(status)
+        self.shell.strip.set_recording(None if since is None else time.time() - since)
         self._check_for_new_clips()
         if self.stack.currentIndex() == _PAGE_DIAGNOSTICS:
             self._refresh_diagnostics(rerun=False)
 
     def _update_status_widgets(self) -> None:
+        shortcuts = self.cfg.get("shortcuts", {})
         replay = describe_recorder(self._status, self.cfg, starting=self._starting)
         autoclip = describe_autoclip(self._status, self.cfg)
         hotkeys = describe_hotkeys(self.hotkeys.enabled, self.hotkeys.summary(), self.hotkeys.states)
-        self.library_page.set_overview(replay, autoclip, hotkeys)
-
-        headline, detail, kind = replay
-        self.side_dot.set_kind(kind)
-        self.side_title.setText(headline)
-        self.side_detail.setText(detail)
         running = self._status is not None or self._starting
-        self.btn_daemon.setText("Stop replay buffer" if running else "Start replay buffer")
-        self.btn_daemon.setProperty("primary", "false" if running else "true")
-        self.btn_daemon.setProperty("stopping", "true" if running else "false")
-        repolish(self.btn_daemon)
-        self.btn_daemon.setEnabled(not self._daemon_busy)
-
-        recording = bool(self._status and self._status.get("recorder", {}).get("running"))
-        self.overlay_window.set_replay_state(recording, bool(self.cfg["autoclip"]["enabled"]))
+        headline, _detail, kind = replay
+        length = format_span(float(self.cfg["recorder"].get("replay_seconds", 60)))
+        game = playing(self._status)
+        self.shell.strip.set_state(
+            headline, (game or f"last {length}") if kind == "ok" else "", kind, running=running, busy=self._daemon_busy
+        )
+        self.shell.status_panel.set_status(
+            replay, autoclip, hotkeys,
+            running=running, busy=self._daemon_busy, global_on=bool(shortcuts.get("global_enabled")),
+        )  # fmt: skip
+        self.settings_page.rules.set_live(game, ((self._status or {}).get("autoclip") or {}).get("source"))
+        self.overlay.set_status(self._status, replay, autoclip, running=running, busy=self._daemon_busy)
+        self.library_page.set_ready(
+            Readiness(
+                running=running,
+                save_key=str(shortcuts.get("save_clip", "")),
+                keys_work_in_games=self.hotkeys.enabled,
+                seconds=int(self.cfg["recorder"].get("replay_seconds", 60)),
+            )
+        )
+        declined = str(self._ui_settings.value("hotkey_offer_declined", "")).lower() == "true"
+        self.library_page.offer_hotkeys(not shortcuts.get("global_enabled") and not declined)
         if self.tray is not None:
             self.tray_status.setText(f"Replay buffer: {headline.lower()}")
-            self.tray_toggle.setText("Stop replay buffer" if running else "Start replay buffer")
+            self.tray_toggle.setText("Turn off the replay buffer" if running else "Turn on the replay buffer")
             self.tray_toggle.setEnabled(not self._daemon_busy)
-            self.tray.setToolTip(f"Clipz — {headline}")
+            self.tray.setToolTip(f"Clipz: {headline.lower()}")
 
     def _refresh_diagnostics(self, *, rerun: bool) -> None:
         if rerun:
@@ -650,43 +760,41 @@ class ClipzWindow(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------------------ library
 
-    def _on_search(self, text: str) -> None:
-        self._search = text
-        self._reload_library()
+    def _start_search(self) -> None:
+        if self.isFullScreen():
+            self._set_fullscreen(False)
+        self.shell.strip.open_search()
 
-    def _on_filter(self, key: str) -> None:
-        self._filter = key
-        self._reload_library()
+    def _on_search(self, text: str) -> None:
+        if text:
+            self.library_page.show_place("search", query=text)
+            if self.stack.currentIndex() != _PAGE_LIBRARY:
+                self._show_page(_PAGE_LIBRARY)
+        else:
+            self.library_page.end_search()
 
     def _manual_refresh(self) -> None:
         self._fingerprint = self.db.fingerprint()
         self._reload_library()
 
     def _reload_library(self) -> None:
-        games = self.db.list_games()
-        total = sum(int(game["count"]) for game in games)
-        options = [("all", f"All clips · {total}"), ("fav", "★  Favorites")]
-        options += [(f"game:{game['game']}", f"{game['game']} · {game['count']}") for game in games]
-        if self._filter not in {key for key, _label in options}:
-            self._filter = "all"
-        self.library_page.set_filters(options, self._filter)
-
-        game_filter = self._filter[5:] if self._filter.startswith("game:") else None
-        clips = self.db.list_clips(
-            game=game_filter,
-            search=self._search or None,
-            favorites_only=self._filter == "fav",
-        )
-        filtered = bool(self._search) or self._filter != "all"
-        self.library_page.set_clips(clips, self.selected_id, filtered=filtered)
-        self.library_page.set_storage(self.db.total_storage_bytes(), float(self.cfg["general"]["max_storage_gb"]))
+        clips = self.db.list_clips(limit=1_000_000)
+        self.art.forget_except({int(clip["id"]) for clip in clips})
+        page = self.library_page
+        page.set_clips(clips)
+        self.shell.rail.set_games(page.library.games())
+        self.settings_page.rules.set_played(name for name, _count in page.library.games())
+        self.overlay.set_library(page.library)
+        self.overlay.set_bookmarks(self.db.list_bookmarks(limit=200))
+        used = sum(int(clip.get("size_bytes") or 0) for clip in clips)
+        self.shell.status_panel.set_storage(used, float(self.cfg["general"]["max_storage_gb"]))
         if self.selected_id is not None:
-            current = self.db.get_clip(self.selected_id)
+            current = page.find(self.selected_id)
             if current is None:
                 self._clip_gone()
             else:
                 self.editor_page.load_clip(current)  # same clip: only refreshes the details
-        self._refresh_editor_choices()
+                self._refresh_neighbours()
         if self._fingerprint is None:
             self._fingerprint = self.db.fingerprint()
 
@@ -697,58 +805,108 @@ class ClipzWindow(QtWidgets.QMainWindow):
         previous = self._fingerprint
         self._fingerprint = fingerprint
         self._reload_library()
-        if previous is not None and fingerprint[1] > previous[1]:
-            newest = self.db.list_clips(limit=1)
-            if newest:
-                clip = newest[0]
-                self._notify(f"Clip saved · {clip['game']} · {clip['trigger_type']}", "success", 4500)
+        if previous is not None and fingerprint[1] > previous[1] and self.library_page.library.clips:
+            newest = self.library_page.library.clips[0]
+            if catalog.is_manual(newest):
+                self._notify("Clip saved", "success", 4500)
+            else:  # the overlay has already announced it over the game
+                name = catalog.event_title(catalog.base_trigger(newest))
+                self.toast.show_message(f"{name} saved from {catalog.game_of(newest)}", "success", 4500)
 
     def _selected(self) -> dict[str, Any] | None:
         return self.db.get_clip(self.selected_id) if self.selected_id is not None else None
 
     def _escape(self) -> None:
-        if self.stack.currentIndex() == _PAGE_EDITOR:
+        """One step back, whatever is on top."""
+        if self.overlay.is_open():
+            self.overlay.dismiss()
+        elif self.shell.status_panel.isVisible():
+            self.shell.status_panel.dismiss()
+        elif self.isFullScreen():
+            self._set_fullscreen(False)
+        elif self.stack.currentIndex() == _PAGE_EDITOR:
             self._show_page(_PAGE_LIBRARY)
+        elif self.shell.strip.search.text():
+            self.shell.strip.close_search()
 
-    def _open_clip_id(self, clip_id: int) -> None:
-        clip = self.db.get_clip(clip_id)
-        if clip:
-            self._open_in_editor(clip, autoplay=False)
+    def _play(self, clip: dict[str, Any]) -> None:
+        self._open_in_editor(clip, autoplay=True)
+
+    def _edit(self, clip: dict[str, Any]) -> None:
+        """Open the clip ready to be cut, without starting it."""
+        self.editor_page.open_tool("cut")
+        self._open_in_editor(clip, autoplay=False)
 
     def _open_in_editor(self, clip: dict[str, Any], *, autoplay: bool) -> None:
         current = self.db.get_clip(int(clip["id"])) or clip
         self.selected_id = int(current["id"])
-        self.library_page.grid.set_selected(self.selected_id)
+        self.library_page.release()
         self.editor_page.load_clip(current, autoplay=autoplay)
-        self._refresh_editor_choices()
+        self._refresh_neighbours()
         self._show_page(_PAGE_EDITOR)
+        self._mark_seen(current)
 
-    def _refresh_editor_choices(self) -> None:
-        choices = [
-            (int(c["id"]), f"{c['game']} · {c['trigger_type']} · {c['filename']}")
-            for c in self.db.list_clips(limit=80)
-        ]
-        self.editor_page.set_clip_choices(choices, self.selected_id)
+    def _mark_seen(self, clip: dict[str, Any]) -> None:
+        """You have watched it, here or in the overlay, so it no longer counts as new."""
+        if not float(clip.get("viewed_at") or 0.0):
+            self.db.update_clip(int(clip["id"]), viewed_at=time.time())
+            self._reload_library()
+
+    def _neighbours(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """The clips saved before and after the open one in the same game."""
+        library = self.library_page.library
+        clip = self.library_page.find(self.selected_id) if self.selected_id is not None else None
+        if clip is None:
+            return None, None
+        order = library.of_game(catalog.game_of(clip))[::-1]
+        index = next(i for i, other in enumerate(order) if other is clip)
+        before = order[index - 1] if index else None
+        after = order[index + 1] if index + 1 < len(order) else None
+        return before, after
+
+    def _refresh_neighbours(self) -> None:
+        before, after = self._neighbours()
+        clip = self.library_page.find(self.selected_id) if self.selected_id is not None else None
+        same_session = bool(
+            clip
+            and after
+            and float(after.get("created_at") or 0) - float(clip.get("created_at") or 0) <= catalog.SESSION_GAP_SECONDS
+        )
+        self.editor_page.set_neighbours(before, after, continues=same_session)
+        if clip is not None:
+            library = self.library_page.library
+            session = library.session_of(clip).clips[::-1]
+            shown = {int(other["id"]) for other in session}
+            first = float(session[-1].get("created_at") or 0.0)
+            older = [
+                other for other in library.of_game(catalog.game_of(clip))
+                if int(other["id"]) not in shown and float(other.get("created_at") or 0.0) < first
+            ]  # fmt: skip
+            self.editor_page.set_session(session, older)
+
+    def _open_neighbour(self, direction: int) -> None:
+        before, after = self._neighbours()
+        clip = after if direction > 0 else before
+        if clip is not None:
+            self._open_in_editor(clip, autoplay=True)
 
     def _clip_gone(self) -> None:
         """The open clip was deleted or removed from the library."""
         self.selected_id = None
         self.editor_page.unload()
-        self.library_page.grid.set_selected(None)
         if self.stack.currentIndex() == _PAGE_EDITOR:
             self._show_page(_PAGE_LIBRARY)
 
     def _clip_context_menu(self, clip: dict[str, Any], position: QtCore.QPoint) -> None:
         menu = QtWidgets.QMenu(self)
-        menu.addAction("Open in editor", lambda: self._open_in_editor(clip, autoplay=True))
-        favorite = bool(clip.get("favorite"))
-        menu.addAction(
-            "Remove from favorites" if favorite else "Add to favorites",
-            lambda: self._toggle_favorite(clip),
-        )
+        menu.addAction("Play", lambda: self._play(clip))
+        menu.addAction("Edit", lambda: self._edit(clip))
+        menu.addSeparator()
+        kept = bool(clip.get("favorite"))
+        menu.addAction("Remove from favorites" if kept else "Add to favorites", lambda: self._toggle_favorite(clip))
         menu.addAction("Show in folder", lambda: self._show_in_folder(clip))
         menu.addSeparator()
-        menu.addAction("Delete…", lambda: self._delete_selected(clip))
+        menu.addAction("Delete clip", lambda: self._delete_selected(clip))
         menu.exec(position)
 
     def _play_external(self) -> None:
@@ -757,7 +915,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
             return
         path = Path(str(clip["filepath"]))
         if not path.is_file():
-            self._notify("That file no longer exists on disk.", "error", 5000)
+            self._notify("That file is no longer on disk.", "error", 5000)
             return
         QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path)))
 
@@ -779,10 +937,11 @@ class ClipzWindow(QtWidgets.QMainWindow):
         clip = self.db.get_clip(int(clip["id"])) if clip else self._selected()
         if not clip:
             return
-        favorite = not bool(clip.get("favorite"))
-        self.db.update_clip(int(clip["id"]), favorite=favorite)
+        keep = not bool(clip.get("favorite"))
+        self.db.update_clip(int(clip["id"]), favorite=keep)
         self._fingerprint = self.db.fingerprint()
         self._reload_library()
+        self._notify("Added to favorites" if keep else "Removed from favorites", "success", 2200)
 
     def _save_tags(self, tags: str) -> None:
         clip = self._selected()
@@ -794,26 +953,31 @@ class ClipzWindow(QtWidgets.QMainWindow):
         clip = self.db.get_clip(int(clip["id"])) if clip else self._selected()
         if not clip:
             return
-        answer = QtWidgets.QMessageBox.question(
-            self,
-            "Delete clip",
-            f"Permanently delete “{clip['filename']}” from disk?",
-            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
-            QtWidgets.QMessageBox.StandardButton.No,
-        )
-        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+        name = catalog.title_of(clip)
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle("Delete clip")
+        box.setText(f"Delete “{name}” from {catalog.when(clip)}?")
+        box.setInformativeText(f"{clip['filename']} is removed from your disk. This can't be undone.")
+        remove = box.addButton("Delete clip", QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
+        keep = box.addButton("Keep it", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(keep)
+        box.exec()
+        if box.clickedButton() is not remove:
             return
-        is_open = self.selected_id is not None and int(clip["id"]) == self.selected_id
+        clip_id = int(clip["id"])
+        is_open = clip_id == self.selected_id
+        # Every player must let go of the file before it can be deleted.
+        self.library_page.release(clip_id)
         if is_open:
-            self.editor_page.release_file()  # the player must let go of the file before it is deleted
-        removed = self.db.delete_clip(int(clip["id"]))
+            self.editor_page.release_file()
+        removed = self.db.delete_clip(clip_id)
         if removed:
             for key in ("filepath", "thumbnail_path"):
                 if removed.get(key):
                     try:
                         Path(removed[key]).unlink(missing_ok=True)
                     except OSError as exc:
-                        self._notify(f"Removed from the library, but couldn't delete {Path(removed[key]).name}: {exc}", "error", 7000)
+                        self._notify(f"Removed from the library, but {Path(removed[key]).name} is still on disk: {exc}", "error", 7000)
         if is_open:
             self._clip_gone()
         self._fingerprint = self.db.fingerprint()
@@ -822,13 +986,12 @@ class ClipzWindow(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------------------ clip tools
 
-    def _register_derived(self, out_path: Path, parent: dict[str, Any], trigger: str) -> None:
-        if out_path.suffix.lower() not in {".mp4", ".mkv", ".webm"}:
-            return
-        info = probe_media(out_path)
-        thumb = generate_thumbnail(out_path)
+    def _add_export(self, path: Path, parent: dict[str, Any], trigger: str, marks: list[tuple[float, str]]) -> None:
+        """Put an exported video into the library. Runs in the thread that made it."""
+        info = probe_media(path)
+        thumb = generate_thumbnail(path)
         self.db.add_clip(
-            filepath=out_path,
+            filepath=path,
             game=str(parent["game"]),
             trigger_type=trigger,
             duration_sec=info.duration_sec,
@@ -838,110 +1001,104 @@ class ClipzWindow(QtWidgets.QMainWindow):
             fps=info.fps,
             audio_tracks=info.audio_tracks,
             thumbnail_path=str(thumb) if thumb else "",
+            marks=marks,
+            viewed_at=time.time(),  # you just made it, so it isn't new to you
         )
 
     @staticmethod
-    def _derived_path(clip: dict[str, Any], tag: str, extension: str | None = None) -> Path:
+    def _derived_path(clip: dict[str, Any], tag: str, extension: str) -> Path:
         """A new file next to the clip that never overwrites an earlier export."""
         source = Path(str(clip["filepath"]))
-        suffix = extension or source.suffix
-        candidate = source.with_name(f"{source.stem}_{tag}{suffix}")
+        stem = f"{source.stem}_{tag}" if tag else source.stem
+        candidate = source.with_name(f"{stem}{extension}")
         number = 2
         while candidate.exists():
-            candidate = source.with_name(f"{source.stem}_{tag}_{number}{suffix}")
+            candidate = source.with_name(f"{stem}_{number}{extension}")
             number += 1
         return candidate
 
-    def _run_clip_tool(self, label: str, work: Callable[[dict[str, Any]], Path], trigger: str, done_label: str) -> None:
+    def _export(self, edit: Edit, output: Output) -> None:
+        """Make a new file from the open clip. One at a time, because each takes everything the processor has."""
+        clip = self._selected()
+        if not clip or self._export_job is not None:
+            return
+        clip_id = int(clip["id"])
+        if output.kind == "video" and output.max_mb and edit.untouched():
+            tag, trigger = f"{output.max_mb}MB", f"Compressed{output.max_mb}MB"
+        elif edit.is_trim() and not output.max_mb and not output.lines:
+            tag, trigger = "trimmed", "Trimmed"
+        else:
+            tag, trigger = "edited", "Edited"
+        target = self._derived_path(clip, "" if edit.untouched() and output.kind != "video" else tag, output.suffix())
+        marks = edit.moved_marks(catalog.marks(clip))
+        keep = (lambda path: self._add_export(path, clip, trigger, marks)) if output.kind == "video" else None
+        job = ExportJob(Path(str(clip["filepath"])), edit, target, output, keep, self)
+        self._export_job = job
+        editor = self.editor_page
+        editor.set_exporting(True)
+
+        def saved(path: str) -> None:
+            editor.show_export(clip_id, path)
+            self._fingerprint = self.db.fingerprint()
+            self._reload_library()
+            self._notify(f"Exported {Path(path).name}", "success", 5000)
+
+        def over() -> None:
+            """The thread has ended, whatever came of it."""
+            self._export_job = None
+            editor.set_exporting(False)
+            job.deleteLater()
+
+        job.progressed.connect(editor.set_export_progress)
+        job.finished.connect(over)
+        job.saved.connect(saved)
+        job.failed.connect(lambda message: self._warn("The export didn't work", message))
+        job.stopped.connect(lambda: self._notify("Export stopped"))
+        job.start()
+
+    def _stop_export(self) -> None:
+        if self._export_job is not None:
+            self._export_job.cancel()
+
+    def _save_frame(self, seconds: float) -> None:
+        """One frame of the recording as a picture, in full quality."""
         clip = self._selected()
         if not clip:
             return
-        editor = self.editor_page
-        editor.set_busy(True)
-        self._notify(label, duration_ms=2500)
-
-        def run() -> Path:
-            out = work(clip)
-            self._register_derived(out, clip, trigger)
-            return out
-
-        def done(out: Path) -> None:
-            editor.set_busy(False)
-            editor.show_export(str(out))
-            self._fingerprint = self.db.fingerprint()
-            self._reload_library()
-            self._notify(f"{done_label} · {out.name}", "success", 5000)
-
-        def failed(message: str) -> None:
-            editor.set_busy(False)
-            self._warn("Clipz", message)
-
-        self._run_task(run, done, on_error=failed)
-
-    def _do_trim(self, start: float, end: float, accurate: bool) -> None:
-        self._run_clip_tool(
-            "Trimming clip…",
-            lambda clip: trim_clip(
-                Path(clip["filepath"]), start, end, self._derived_path(clip, "trimmed"), accurate=accurate
-            ),
-            "Trimmed",
-            "Trimmed",
-        )
-
-    def _do_cut(self, start: float, end: float) -> None:
-        self._run_clip_tool(
-            "Cutting out the selection…",
-            lambda clip: remove_segment(Path(clip["filepath"]), start, end, self._derived_path(clip, "cut")),
-            "Edited",
-            "Cut saved",
-        )
-
-    def _do_compress(self, target_mb: int) -> None:
-        self._run_clip_tool(
-            f"Compressing to under {target_mb} MB…",
-            lambda clip: compress_for_target_size(
-                Path(clip["filepath"]), target_mb=float(target_mb), output_path=self._derived_path(clip, f"{target_mb}MB")
-            ),
-            f"Compressed{target_mb}MB",
-            "Compressed",
-        )
-
-    def _do_audio(self, mode: str) -> None:
-        tags = {"mute-mic": "nomic", "mix": "mixed", "mute-all": "muted", "extract-mp3": "audio"}
-        extension = ".mp3" if mode == "extract-mp3" else None
-        self._run_clip_tool(
-            "Processing audio…",
-            lambda clip: process_audio_tracks(
-                Path(clip["filepath"]), mode=mode, output_path=self._derived_path(clip, tags.get(mode, "audio"), extension)
-            ),
-            f"Audio_{sanitize_segment(mode)}",
-            "Saved",
-        )
-
-    def _do_gif(self, start: float, end: float, fps: int, width: int) -> None:
-        stop = min(end, start + 30.0)
-        self._run_clip_tool(
-            "Exporting GIF…",
-            lambda clip: export_gif(
-                Path(clip["filepath"]), start, stop, self._derived_path(clip, "clip", ".gif"), fps=fps, width=width
-            ),
-            "GIF",
-            "GIF exported",
-        )
-
-    def _do_frame(self, seconds: float) -> None:
-        clip = self._selected()
-        duration = float(clip.get("duration_sec") or 0.0) if clip else 0.0
+        clip_id = int(clip["id"])
+        duration = float(clip.get("duration_sec") or 0.0)
         if duration > 0.1:
             seconds = min(seconds, duration - 0.1)  # a frame exactly at the end does not exist
-        self._run_clip_tool(
-            "Saving the frame…",
-            lambda clip: extract_frame(
-                Path(clip["filepath"]), seconds, self._derived_path(clip, f"frame_{int(seconds * 1000)}ms", ".png")
-            ),
-            "Frame",
-            "Frame saved",
+        target = self._derived_path(clip, f"frame_{int(seconds * 1000)}ms", ".png")
+        self._run_task(
+            lambda: extract_frame(Path(str(clip["filepath"])), seconds, target),
+            lambda path: self._picture_saved(clip_id, path),
         )
+
+    def _save_picture(self, picture: QtGui.QImage, seconds: float) -> None:
+        """What the edit looks like at this moment."""
+        clip = self._selected()
+        if not clip:
+            return
+        target = self._derived_path(clip, f"frame_{int(seconds * 1000)}ms", ".png")
+        if picture.isNull() or not picture.save(str(target), "PNG"):
+            self._notify(f"Couldn't save {target.name}. Is the disk full?", "error", 6000)
+        else:
+            self._picture_saved(int(clip["id"]), target)
+
+    def _picture_saved(self, clip_id: int, path: Path) -> None:
+        self.editor_page.show_export(clip_id, str(path))
+        self._notify("Picture saved", "success")
+
+    def _copy_export(self, path: str) -> None:
+        """Copy the file itself, so that it can be pasted into a chat or a folder."""
+        if not Path(path).is_file():
+            self._notify("That file is no longer on the disk.", "error", 5000)
+            return
+        data = QtCore.QMimeData()
+        data.setUrls([QtCore.QUrl.fromLocalFile(path)])
+        QtWidgets.QApplication.clipboard().setMimeData(data)
+        self._notify("Copied. Paste it into a chat.", "success")
 
     def _rename_clip(self, new_name: str) -> None:
         clip = self._selected()
@@ -978,7 +1135,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
             return
         found = self.db.get_clip_by_path(Path(path))
         if found:
-            self._open_in_editor(found, autoplay=False)
+            self._open_in_editor(found, autoplay=True)
         else:
             QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(path))
 
@@ -1017,13 +1174,14 @@ class ClipzWindow(QtWidgets.QMainWindow):
             self._warn("Couldn't save settings", str(exc))
             return
         self.cfg = updated
+        forget_unused(updated)
 
         try:
             autostart.set_enabled(self.settings_page.login_autostart_enabled())
         except OSError as exc:
             self._notify(f"Couldn't update the login autostart entry: {exc}", "error", 6000)
 
-        self.overlay_window.set_corner(str(updated["overlay"]["corner"]))
+        self._apply_options()
         self._build_shortcuts()
         self._apply_hotkeys()
 
@@ -1049,13 +1207,15 @@ class ClipzWindow(QtWidgets.QMainWindow):
         if problems:
             self._notify("Settings saved. " + problems[0], "error", 8000)
         elif restart and engine_alive:
-            self._notify("Settings saved. Restarting the replay buffer to apply them…", "success", 4500)
+            self._notify("Settings saved. The replay buffer restarts to use them.", "success", 4500)
         else:
             self._notify("Settings saved", "success", 2600)
 
     # ------------------------------------------------------------------ tray and lifecycle
 
     def _on_tray_activated(self, reason: QtWidgets.QSystemTrayIcon.ActivationReason) -> None:
+        if IS_MACOS:
+            return  # a click on the menu bar icon already opens its menu
         if reason == QtWidgets.QSystemTrayIcon.ActivationReason.Trigger:
             if self.isVisible() and not self.isMinimized():
                 self.hide()
@@ -1070,7 +1230,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
             return
         self._quitting = True
         self._force_quit = True
-        self.overlay_window.hide()
+        self.overlay.shutdown()
         self.hotkeys.shutdown()
         proc = self._daemon_proc
         if proc is not None and proc.poll() is None:
@@ -1081,15 +1241,26 @@ class ClipzWindow(QtWidgets.QMainWindow):
                 proc.wait(timeout=12)
             except (OSError, subprocess.TimeoutExpired):
                 proc.terminate()
+        if self._export_job is not None:
+            self._export_job.cancel()
+            self._export_job.wait(20000)
         for worker in list(self._workers):
             worker.wait(20000)  # never exit with a thread still running
+        self.library_page.release()
         self.editor_page.shutdown()
         self.settings_page.shutdown()
-        self._ui_settings.setValue("geometry", self.saveGeometry())
+        self.art.shutdown()
+        self.games.shutdown()
+        self._remember_geometry()
         QtWidgets.QApplication.quit()
 
+    def _remember_geometry(self) -> None:
+        if not self.isFullScreen():
+            self._ui_settings.setValue("geometry", self.saveGeometry())
+
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
-        self._ui_settings.setValue("geometry", self.saveGeometry())
+        self._set_fullscreen(False)
+        self._remember_geometry()
         if (
             self.tray is not None
             and not self._force_quit
@@ -1102,7 +1273,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
                 self._tray_hint_shown = True
                 self.tray.showMessage(
                     "Clipz is still running",
-                    "Hotkeys and auto-clipping keep working. Quit from the tray menu.",
+                    "Hotkeys and auto-clipping keep working. To quit, use this icon's menu.",
                     QtWidgets.QSystemTrayIcon.MessageIcon.Information,
                     4000,
                 )

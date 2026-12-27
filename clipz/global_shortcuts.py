@@ -1,4 +1,4 @@
-"""System-wide hotkeys: Windows RegisterHotKey, KDE's KGlobalAccel (direct), or the XDG GlobalShortcuts portal.
+"""System-wide hotkeys: Windows RegisterHotKey, macOS RegisterEventHotKey, KDE's KGlobalAccel or the XDG portal.
 
 Qt shortcuts only fire while a Clipz window has focus. Games have focus while you play, so the
 hotkeys must be registered with the desktop itself. On KDE Plasma the portal registers actions
@@ -25,12 +25,12 @@ except ImportError:  # pragma: no cover - depends on the platform
     QtDBus = None  # type: ignore[assignment]
 
 HOTKEY_LABELS: dict[str, str] = {
-    "save_clip": "Save replay",
-    "save_30s": "Save last 30 seconds",
-    "screenshot": "Take screenshot",
-    "toggle_recording": "Toggle continuous recording",
-    "bookmark": "Drop bookmark",
-    "toggle_overlay": "Toggle game bar",
+    "save_clip": "Save clip",
+    "save_30s": "Save the last 30 seconds",
+    "screenshot": "Take a screenshot",
+    "toggle_recording": "Start or stop recording",
+    "bookmark": "Add a bookmark",
+    "toggle_overlay": "Open the overlay",
 }
 
 _QT = QtCore.Qt
@@ -83,6 +83,14 @@ def _is_standalone_key(key: int) -> bool:
     return _KEY_F1 <= key <= _KEY_F35 or key in _STANDALONE_KEYS or _KEY_BACK <= key <= 0x010000FF
 
 
+def _shown(sequence: str) -> str:
+    """The shortcut the way this system writes it: ⌃⌥S on a Mac, Ctrl+Alt+S elsewhere."""
+    if not sysinfo.IS_MACOS:
+        return sequence
+    portable, native = QtGui.QKeySequence.SequenceFormat.PortableText, QtGui.QKeySequence.SequenceFormat.NativeText
+    return QtGui.QKeySequence(sequence, portable).toString(native)
+
+
 def global_shortcut_problem(sequence: str) -> str | None:
     """Why `sequence` cannot safely be a system-wide hotkey, or None if it can (or is empty)."""
     sequence = sequence.strip()
@@ -90,12 +98,13 @@ def global_shortcut_problem(sequence: str) -> str | None:
         return None
     combo = _single_combination(sequence)
     if combo is None:
-        return "Multi-step shortcuts can't be system-wide"
+        return "Shortcuts with several steps can't be system-wide"
     if combo.keyboardModifiers().value & _MODIFIER_MASK:
         return None
     if _is_standalone_key(combo.key().value):
         return None
-    return "Add Ctrl, Alt or Meta (or use an F-key) to make it system-wide. Bare keys would break typing everywhere"
+    keys = "Command, Option or Control" if sysinfo.IS_MACOS else "Ctrl, Alt or Meta"
+    return f"Add {keys} (or use an F-key) to make it system-wide. Bare keys would break typing everywhere"
 
 
 def global_shortcut_warning(sequence: str) -> str | None:
@@ -105,10 +114,13 @@ def global_shortcut_warning(sequence: str) -> str | None:
         return None
     mods = combo.keyboardModifiers().value
     key = combo.key().value
+    if sysinfo.IS_MACOS and _KEY_F1 <= key <= _KEY_F1 + 11:
+        return "Hold fn as well, unless System Settings, Keyboard, makes F1 to F12 standard function keys"
     if mods & (_QT.KeyboardModifier.AltModifier.value | _QT.KeyboardModifier.MetaModifier.value):
         return None
     if mods & _QT.KeyboardModifier.ControlModifier.value and not _is_standalone_key(key):
-        return f"{sequence} will also stop working in other apps while Clipz runs. Alt or Meta avoids that"
+        better = "Option or Control" if sysinfo.IS_MACOS else "Alt or Meta"  # Qt calls the Command key "Ctrl"
+        return f"{_shown(sequence)} will also stop working in other apps while Clipz runs. {better} avoids that"
     return None
 
 
@@ -217,7 +229,7 @@ class KGlobalAccelBackend(QtCore.QObject):
             return
         bus = QtDBus.QDBusConnection.sessionBus()
         if not bus.connect(_KDE_SERVICE, path, _KDE_COMPONENT_IFACE, "globalShortcutPressed", self._on_pressed):
-            raise HotkeyError("Unable to listen for KDE global shortcut activations")
+            raise HotkeyError("KDE does not report when a hotkey is pressed")
         self._connected_path = path
 
     @QtCore.pyqtSlot(str, str, "qlonglong")
@@ -420,6 +432,110 @@ class WindowsHotkeyBackend(QtCore.QObject):
 
 
 # --------------------------------------------------------------------------------------------------
+# macOS: Carbon's RegisterEventHotKey, delivered through Qt's own event loop
+# --------------------------------------------------------------------------------------------------
+
+
+def _mac_key_table() -> dict[int, int]:
+    """Qt key code -> macOS virtual key code for the keys that type no character."""
+    k = QtCore.Qt.Key
+    table = {
+        k.Key_Return.value: 36, k.Key_Tab.value: 48, k.Key_Space.value: 49, k.Key_Backspace.value: 51,
+        k.Key_Escape.value: 53, k.Key_Enter.value: 76, k.Key_Help.value: 114, k.Key_Insert.value: 114,
+        k.Key_Home.value: 115, k.Key_PageUp.value: 116, k.Key_Delete.value: 117, k.Key_End.value: 119,
+        k.Key_PageDown.value: 121, k.Key_Left.value: 123, k.Key_Right.value: 124, k.Key_Down.value: 125,
+        k.Key_Up.value: 126,
+    }  # fmt: skip
+    function_keys = (122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90)
+    for number, code in enumerate(function_keys):
+        table[k.Key_F1.value + number] = code
+    return table
+
+
+def mac_hotkey(sequence: str, characters: dict[str, int]) -> tuple[int, int] | None:
+    """(virtual key code, modifiers) for a Qt key sequence. `characters` says which key types what."""
+    from . import macos_hotkeys as carbon
+
+    combo = _single_combination(sequence)
+    if combo is None:
+        return None
+    key = combo.key().value
+    code = _mac_key_table().get(key)
+    if code is None and 32 < key <= 0x10FFFF:  # Qt writes a character key as its Unicode number
+        code = characters.get(chr(key).lower())
+    if code is None:
+        return None
+    mods = combo.keyboardModifiers()
+    flags = 0
+    for modifier, flag in (
+        (QtCore.Qt.KeyboardModifier.ControlModifier, carbon.COMMAND),  # Qt swaps these two on a Mac
+        (QtCore.Qt.KeyboardModifier.MetaModifier, carbon.CONTROL),
+        (QtCore.Qt.KeyboardModifier.AltModifier, carbon.OPTION),
+        (QtCore.Qt.KeyboardModifier.ShiftModifier, carbon.SHIFT),
+    ):
+        if mods & modifier:
+            flags |= flag
+    return code, flags
+
+
+class MacHotkeyBackend(QtCore.QObject):
+    """Registers system-wide hotkeys with macOS. Needs no permission. Has to be used from the main thread."""
+
+    activated = QtCore.pyqtSignal(str)
+
+    def __init__(self, parent: QtCore.QObject | None = None) -> None:
+        super().__init__(parent)
+        self._keys: Any = None
+        self._actions: dict[int, str] = {}
+
+    @staticmethod
+    def available() -> bool:
+        return sysinfo.IS_MACOS
+
+    def _on_pressed(self, number: int) -> None:
+        action = self._actions.get(number)
+        if action:
+            self.activated.emit(action)
+
+    def apply(self, actions: dict[str, tuple[str, str]]) -> dict[str, HotkeyState]:
+        from . import macos_hotkeys as carbon
+
+        self.release()
+        results: dict[str, HotkeyState] = {}
+        self._keys = carbon.HotKeys(self._on_pressed)
+        characters, taken = carbon.key_codes(), carbon.system_shortcuts()
+        for number, (action, (_label, sequence)) in enumerate(actions.items(), start=1):
+            if not sequence:
+                results[action] = HotkeyState("off")
+                continue
+            shown = _shown(sequence)
+            parsed = mac_hotkey(sequence, characters)
+            if parsed is None:
+                results[action] = HotkeyState("error", f"{shown} can't be a system-wide hotkey on a Mac")
+                continue
+            if parsed in taken:
+                results[action] = HotkeyState(
+                    "conflict", f"macOS uses {shown} itself. Pick another one, or free it in System Settings, Keyboard"
+                )
+                continue
+            error = self._keys.register(number, *parsed)
+            if error == 0:
+                self._actions[number] = action
+                results[action] = HotkeyState("active", f"{shown} is registered with macOS")
+            elif error == carbon.ALREADY_TAKEN:
+                results[action] = HotkeyState("conflict", f"{shown} is already used by another app")
+            else:
+                results[action] = HotkeyState("error", f"macOS refused {shown} (error {error})")
+        return results
+
+    def release(self, *, remove: bool = False) -> None:
+        self._actions = {}
+        if self._keys is not None:
+            self._keys.release()
+            self._keys = None
+
+
+# --------------------------------------------------------------------------------------------------
 # Everything else: XDG desktop portal (python-dbus + GLib on a worker thread)
 # --------------------------------------------------------------------------------------------------
 
@@ -483,7 +599,10 @@ class GlobalShortcutsPortal(QtCore.QObject):
             from gi.repository import GLib
         except ImportError as exc:
             raise RuntimeError(
-                "System-wide hotkeys on this desktop need the optional python-dbus and python-gobject packages."
+                "On this desktop the AppImage can't take hotkeys while you play. In the keyboard settings of your desktop, "
+                "bind a key to the AppImage followed by the word save."
+                if os.environ.get("APPIMAGE")
+                else "Hotkeys in games need the packages python-dbus and python-gobject on this desktop."
             ) from exc
 
         threads_init()
@@ -495,7 +614,7 @@ class GlobalShortcutsPortal(QtCore.QObject):
                 _PORTAL_INTERFACE,
             )
         except dbus.DBusException as exc:
-            raise RuntimeError(f"The session D-Bus or GlobalShortcuts portal is unavailable: {exc}") from exc
+            raise RuntimeError(f"This desktop offers no system-wide hotkeys: {exc}") from exc
 
         self._dbus = dbus
         self._glib = GLib
@@ -530,7 +649,7 @@ class GlobalShortcutsPortal(QtCore.QObject):
         try:
             request_path = str(self._portal.CreateSession(options))
         except (self._dbus.DBusException, TypeError, ValueError) as exc:
-            self.failed.emit(f"Unable to create the global-shortcut session: {exc}")
+            self.failed.emit(f"The desktop did not open a session for hotkeys: {exc}")
             return False
         self._pending_requests[request_path] = (
             lambda response, results: self._on_session_created(response, results, generation)
@@ -561,11 +680,11 @@ class GlobalShortcutsPortal(QtCore.QObject):
                 self._close_portal_session(str(stale_handle))
             return
         if response != 0:
-            self.failed.emit("The desktop declined the Clipz global-shortcut session.")
+            self.failed.emit("The desktop declined system-wide hotkeys for Clipz.")
             return
         session_handle = results.get("session_handle")
         if not session_handle:
-            self.failed.emit("The desktop portal created no global-shortcut session handle.")
+            self.failed.emit("The desktop did not open a session for hotkeys.")
             return
         self._session_handle = str(session_handle)
 
@@ -602,7 +721,7 @@ class GlobalShortcutsPortal(QtCore.QObject):
                 )
             )
         except (self._dbus.DBusException, TypeError, ValueError) as exc:
-            self.failed.emit(f"Unable to register global game shortcuts: {exc}")
+            self.failed.emit(f"The hotkeys could not be registered: {exc}")
             return
         self._pending_requests[request_path] = (
             lambda bind_response, _bind_results: self._on_shortcuts_bound(
@@ -617,9 +736,9 @@ class GlobalShortcutsPortal(QtCore.QObject):
         if response == 0:
             self.registered.emit()
         elif response == 1:
-            self.failed.emit("Global game shortcuts were not approved.")
+            self.failed.emit("The hotkeys were not approved.")
         else:
-            self.failed.emit(f"Global game shortcut registration failed (portal response {response}).")
+            self.failed.emit(f"The hotkeys could not be registered (portal response {response}).")
 
     def _on_activated(
         self,
@@ -647,7 +766,7 @@ class GlobalShortcutsPortal(QtCore.QObject):
             )
             session.Close()
         except self._dbus.DBusException as exc:
-            self.failed.emit(f"Unable to close the global-shortcut session: {exc}")
+            self.failed.emit(f"The hotkey session could not be closed: {exc}")
 
     def _stop_loop(self) -> bool:
         self._close_session_in_loop()
@@ -670,7 +789,7 @@ class GlobalHotkeys(QtCore.QObject):
         super().__init__(parent)
         self._component = component
         self._kde: KGlobalAccelBackend | None = None
-        self._windows: WindowsHotkeyBackend | None = None
+        self._native: WindowsHotkeyBackend | MacHotkeyBackend | None = None  # the system's own hotkey service
         self._portal: GlobalShortcutsPortal | None = None
         self.backend = ""
         self.enabled = False
@@ -714,9 +833,9 @@ class GlobalHotkeys(QtCore.QObject):
             self.changed.emit()
             return
 
-        if WindowsHotkeyBackend.available():
-            self.backend = "Windows"
-            self._apply_windows(bindable)
+        if WindowsHotkeyBackend.available() or MacHotkeyBackend.available():
+            self.backend = "Windows" if sysinfo.IS_WINDOWS else "macOS"
+            self._apply_native(bindable)
         elif KGlobalAccelBackend.available():
             self.backend = "KDE Plasma"
             self._apply_kde(bindable)
@@ -724,7 +843,7 @@ class GlobalHotkeys(QtCore.QObject):
             # Started at login before KDE's shortcut service was up; try again shortly.
             self._kde_retries += 1
             self.backend = "KDE Plasma"
-            self.error = "Waiting for KDE's shortcut service…"
+            self.error = "Waiting for KDE's shortcut service"
             self._retry_timer.start(3000)
         else:
             self._apply_portal(bindable)
@@ -741,8 +860,8 @@ class GlobalHotkeys(QtCore.QObject):
             self._portal.shutdown()
 
     def _release(self, *, remove: bool) -> None:
-        if self._windows is not None:
-            self._windows.release()
+        if self._native is not None:
+            self._native.release()
         if self._kde is not None:
             self._kde.release(remove=remove)
         elif remove and KGlobalAccelBackend.available():
@@ -751,12 +870,12 @@ class GlobalHotkeys(QtCore.QObject):
         if self._portal is not None and remove:
             self._portal.close_session()
 
-    def _apply_windows(self, bindable: dict[str, str]) -> None:
-        if self._windows is None:
-            self._windows = WindowsHotkeyBackend(self)
-            self._windows.activated.connect(self.activated)
+    def _apply_native(self, bindable: dict[str, str]) -> None:
+        if self._native is None:
+            self._native = MacHotkeyBackend(self) if MacHotkeyBackend.available() else WindowsHotkeyBackend(self)
+            self._native.activated.connect(self.activated)
         request = {action: (label, bindable.get(action, "")) for action, label in HOTKEY_LABELS.items()}
-        for action, state in self._windows.apply(request).items():
+        for action, state in self._native.apply(request).items():
             if state.status == "off" and self.states.get(action, HotkeyState("off")).status in {"inapp", "off"}:
                 continue
             self.states[action] = state

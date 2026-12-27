@@ -1,114 +1,260 @@
 name: Release
 
+# Builds everything that hangs on a release, tries out the finished files and uploads them.
+#
+# A real release (tag pushed, release drafted):   gh workflow run release.yml --ref v3.0.0 -f tag=v3.0.0
+# A dry run that uploads nothing:                 gh workflow run release.yml --ref <branch>
+# Publishing a release that has no files yet starts it too.
 on:
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build and upload for (for example v2.0.0). Leave empty for a dry run that builds and tests but uploads nothing."
+        description: "Release tag to build and upload for, for example v3.0.0. Leave empty for a dry run that builds and tests but uploads nothing."
         required: false
         default: ""
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  REF: ${{ github.event.release.tag_name || inputs.tag || github.sha }}
+  PYTHONUTF8: "1"
+
+# Only plain `run` steps here: the repository's Actions policy allows no external actions.
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  windows:
-    name: Windows build
-    runs-on: windows-latest
-    env:
-      QT_QPA_PLATFORM: offscreen
-      PYTHONUTF8: "1"
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  plan:
+    name: Check the version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # drafts are only visible with it
+    outputs:
+      build: ${{ steps.look.outputs.build }}
     steps:
-      - name: Check out the release tag (or the dispatched commit for a dry run)
-        shell: bash
+      - name: Check out
         run: |
-          git init -q .
-          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
-          if [ -n "$TAG" ]; then git fetch -q --depth 1 origin "refs/tags/$TAG"; else git fetch -q --depth 1 origin "${{ github.sha }}"; fi
-          git checkout -q FETCH_HEAD
-
-      - name: Python packages
-        run: python -m pip install --upgrade pip PyQt6 pyinstaller
-
-      - name: Version
-        id: version
-        shell: bash
+          git init -q . && git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch -q --depth 1 origin "$REF" && git checkout -q FETCH_HEAD
+      - name: The tag must match the version in the code
         run: |
-          VERSION=$(python -c "import re; print(re.search(r'__version__ = \"([^\"]+)\"', open('clipz/__init__.py').read()).group(1))")
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Building Clipz $VERSION"
-
-      - name: Download ffmpeg
-        shell: pwsh
-        run: |
-          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile ffmpeg.zip
-          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-src
-          New-Item -ItemType Directory -Force -Path ffmpeg-bundle | Out-Null
-          $bin = Get-ChildItem -Path ffmpeg-src -Recurse -Filter ffmpeg.exe | Select-Object -First 1
-          Copy-Item $bin.FullName ffmpeg-bundle\
-          Copy-Item (Join-Path $bin.DirectoryName "ffprobe.exe") ffmpeg-bundle\
-          Get-ChildItem ffmpeg-bundle
-
-      - name: Run the test suite
-        run: |
-          $env:PATH = "$PWD\ffmpeg-bundle;$env:PATH"
-          python -m unittest discover -s tests -v
-
-      - name: Build icon and executables
-        run: |
-          python packaging/windows/make_icon.py
-          pyinstaller --noconfirm --clean --distpath dist --workpath build packaging/windows/clipz.spec
-
-      - name: Bundle ffmpeg and notices
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist\Clipz\ffmpeg | Out-Null
-          Copy-Item ffmpeg-bundle\* dist\Clipz\ffmpeg\
-          Copy-Item LICENSE dist\Clipz\LICENSE.txt
-          Copy-Item THIRD_PARTY_NOTICES.md dist\Clipz\THIRD_PARTY_NOTICES.md
-
-      - name: Smoke-test the packaged executables
-        shell: pwsh
-        run: |
-          $env:QT_QPA_PLATFORM = "offscreen"
-          & dist\Clipz\clipz-cli.exe --version
-          if ($LASTEXITCODE -ne 0) { throw "clipz-cli.exe --version failed" }
-          & dist\Clipz\clipz-cli.exe doctor
-          if ($LASTEXITCODE -ne 0) { throw "clipz-cli.exe doctor failed" }
-          # The desktop app must start and keep running; it is stopped after a few seconds.
-          $app = Start-Process -FilePath dist\Clipz\Clipz.exe -ArgumentList "--background" -PassThru
-          Start-Sleep -Seconds 12
-          $log = Join-Path $env:LOCALAPPDATA "Clipz\cache\clipz.log"
-          if (Test-Path $log) { Write-Host "----- clipz.log -----"; Get-Content $log; Write-Host "---------------------" }
-          foreach ($f in @("Clipz\run\daemon_status.json", "Clipz\cache\recorder.log", "Clipz\cache\daemon.log")) {
-            $path = Join-Path $env:LOCALAPPDATA $f
-            Write-Host "----- $f -----"
-            if (Test-Path $path) { Get-Content $path -Tail 25 } else { Write-Host "(missing)" }
-          }
-          if ($app.HasExited) { throw "Clipz.exe exited early with code $($app.ExitCode)" }
-          Stop-Process -Id $app.Id -Force
-          & dist\Clipz\clipz-cli.exe games
-          Start-Sleep -Seconds 4
-
-      - name: Portable zip
-        shell: pwsh
-        run: |
-          Compress-Archive -Path dist\Clipz -DestinationPath "dist\Clipz-${{ steps.version.outputs.version }}-windows-x64.zip"
-
-      - name: Installer
-        shell: pwsh
-        run: |
-          choco install innosetup -y --no-progress
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=${{ steps.version.outputs.version }} packaging\windows\clipz.iss
-          Get-ChildItem dist
-
-      - name: Upload to the release
-        if: env.TAG != ''
-        shell: pwsh
+          version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' clipz/__init__.py)
+          echo "Clipz $version, tag '${TAG:-none, this is a dry run}'"
+          [ -z "$TAG" ] || [ "$TAG" = "v$version" ]
+      - name: See what is left to do
+        id: look
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload $env:TAG "dist\Clipz-${{ steps.version.outputs.version }}-windows-x64.zip" "dist\Clipz-Setup-${{ steps.version.outputs.version }}.exe" --clobber --repo ${{ github.repository }}
+          build=true
+          # Publishing a draft fires the release event as well. Its files were made while it was a draft: leave them be.
+          if [ "$GITHUB_EVENT_NAME" = release ] &&
+             gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -qx SHA256SUMS; then
+            echo "This release already has its files."
+            build=false
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: Windows
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - name: Check out
+        run: |
+          git init -q . && git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch -q --depth 1 origin "$REF" && git checkout -q FETCH_HEAD
+      - name: Set up Python and ffmpeg
+        run: |
+          python=$(ls -d "$(cygpath "$RUNNER_TOOL_CACHE")"/Python/3.14.*/x64/python.exe | sort -V | tail -1)
+          "$python" -m venv .venv
+          .venv/Scripts/python -m pip install -q --disable-pip-version-check -r packaging/requirements.txt
+          .venv/Scripts/python packaging/fetch_ffmpeg.py build/ffmpeg
+          echo "VERSION=$(.venv/Scripts/python -c 'import clipz; print(clipz.__version__)' | tr -d '\r')" >> "$GITHUB_ENV"
+      - name: Run the tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          PATH="$PWD/build/ffmpeg/bin:$PATH"
+          .venv/Scripts/python -c "import faulthandler, unittest; faulthandler.dump_traceback_later(840, exit=True); unittest.main(module=None, argv=['unittest', 'discover', '-s', 'tests'])"
+      - name: Build the app
+        run: |
+          .venv/Scripts/python packaging/make_icons.py
+          .venv/Scripts/pyinstaller --noconfirm --clean --distpath dist --workpath build packaging/clipz.spec
+          mkdir -p dist/Clipz/ffmpeg
+          cp build/ffmpeg/bin/* build/ffmpeg/LICENSE.txt dist/Clipz/ffmpeg/
+          cp LICENSE dist/Clipz/LICENSE.txt
+          cp THIRD_PARTY_NOTICES.md clipz/ui/fonts/OFL.txt dist/Clipz/
+          (cd dist && 7z a -tzip -mx=7 -bso0 "Clipz-$VERSION-windows-x64.zip" Clipz)
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          & $iscc /Qp "/DAppVersion=$env:VERSION" packaging\windows\clipz.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-ChildItem dist\*.exe, dist\*.zip | Format-Table Name, Length
+      - name: Install it and try it out
+        shell: pwsh
+        run: |
+          $target = "$env:RUNNER_TEMP\Clipz installed"
+          $setup = Start-Process "dist\Clipz-Setup-$env:VERSION.exe" -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=`"$target`""
+          if ($setup.ExitCode) { throw "setup failed with $($setup.ExitCode)" }
+          .venv\Scripts\python packaging\smoke_test.py --app "$target\Clipz.exe" --cli "$target\clipz-cli.exe" --tools "$target\ffmpeg" --screen --print-pictures
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Start-Process "$target\unins000.exe" -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          Start-Sleep 5
+          if (Test-Path "$target\Clipz.exe") { throw "the uninstaller left Clipz behind" }
+      - name: Upload
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "dist/Clipz-Setup-$VERSION.exe" "dist/Clipz-$VERSION-windows-x64.zip" --clobber --repo "$GITHUB_REPOSITORY"
+
+  macos:
+    name: macOS (${{ matrix.kind }})
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, kind: apple-silicon, python: arm64 }
+          - { os: macos-15-intel, kind: intel, python: x64 }
+    steps:
+      - name: Check out
+        run: |
+          git init -q . && git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch -q --depth 1 origin "$REF" && git checkout -q FETCH_HEAD
+      - name: Set up Python
+        run: |
+          # The runner's cached Pythons come from python.org and also run on older macOS versions. Homebrew's does not.
+          python=$(ls -d "$RUNNER_TOOL_CACHE"/Python/3.14.*/${{ matrix.python }}/bin/python3 | sort -V | tail -1)
+          "$python" -m venv .venv
+          .venv/bin/python -m pip install -q --disable-pip-version-check -r packaging/requirements.txt
+          echo "VERSION=$(.venv/bin/python -c 'import clipz; print(clipz.__version__)')" >> "$GITHUB_ENV"
+      - name: Build the app and the disk image
+        run: PYTHON=.venv/bin/python packaging/macos/build.sh
+      - name: Run the tests with the ffmpeg it ships
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          PATH="$PWD/build/ffmpeg/bin:$PATH"
+          .venv/bin/python -c "import faulthandler, unittest; faulthandler.dump_traceback_later(840, exit=True); unittest.main(module=None, argv=['unittest', 'discover', '-s', 'tests'])"
+      - name: Open the disk image and try the app out
+        run: |
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" "dist/Clipz-$VERSION-macos-${{ matrix.kind }}.dmg" >/dev/null
+          ls -la "$RUNNER_TEMP/dmg"
+          mkdir -p "$RUNNER_TEMP/Applications" && cp -R "$RUNNER_TEMP/dmg/Clipz.app" "$RUNNER_TEMP/Applications/"
+          hdiutil detach -quiet "$RUNNER_TEMP/dmg"
+          app="$RUNNER_TEMP/Applications/Clipz.app"
+          codesign --verify --deep --strict "$app" && codesign -dv "$app" 2>&1 | grep -i "identifier\|signature"
+          plutil -p "$app/Contents/Info.plist"
+          .venv/bin/python packaging/smoke_test.py --app "$app/Contents/MacOS/Clipz" --cli "$app/Contents/MacOS/clipz-cli" --tools "$app/Contents/MacOS/bin" --screen --print-pictures
+      - name: Upload
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "dist/Clipz-$VERSION-macos-${{ matrix.kind }}.dmg" --clobber --repo "$GITHUB_REPOSITORY"
+
+  linux:
+    name: Linux AppImage and source
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - name: Check out
+        run: |
+          git init -q . && git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch -q --depth 1 origin "$REF" && git checkout -q FETCH_HEAD
+          echo "VERSION=$(python3 -B -c 'import clipz; print(clipz.__version__)')" >> "$GITHUB_ENV"
+      - name: Pack the source
+        run: |
+          mkdir -p dist
+          git archive --prefix="clipz-$VERSION/" -o "dist/clipz-$VERSION-source.tar.gz" HEAD -- . ":(exclude)website" ":(exclude)marketing"
+      - name: Build the AppImage
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src almalinux:9 packaging/linux/build-appimage.sh
+          sudo chown -R "$(id -u):$(id -g)" .
+      - name: Try it out on this Ubuntu, mounted as a file
+        run: |
+          image="$PWD/dist/Clipz-$VERSION-linux-x86_64.AppImage"
+          sudo apt-get update -q && sudo apt-get install -y -q fuse3 xvfb libxcb1 libx11-xcb1 libegl1 libgl1 libfontconfig1 libasound2t64 fonts-dejavu-core >/dev/null
+          "$image" --appimage-extract >/dev/null
+          xvfb-run -a -s "-screen 0 1440x900x24" python3 -B packaging/smoke_test.py --app "$image" --cli "$image" --tools squashfs-root/usr/lib/clipz/ffmpeg/bin --screen --print-pictures
+      - name: Try it out on Ubuntu 22.04, Debian 12 and Fedora
+        run: |
+          for system in ubuntu:22.04 debian:12 fedora:latest; do
+            echo "::group::$system"
+            docker run --rm -v "$PWD:/src:ro" "$system" sh /src/packaging/linux/test-appimage.sh "/src/dist/Clipz-$VERSION-linux-x86_64.AppImage"
+            echo "::endgroup::"
+          done
+      - name: Upload
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" "dist/Clipz-$VERSION-linux-x86_64.AppImage" "dist/clipz-$VERSION-source.tar.gz" --clobber --repo "$GITHUB_REPOSITORY"
+
+  arch:
+    name: Arch package
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Check out
+        run: |
+          git init -q . && git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git fetch -q --depth 1 origin "$REF" && git checkout -q FETCH_HEAD
+      - name: Build, install and try out the package in Arch Linux
+        run: |
+          mkdir -p dist
+          docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out" archlinux:base-devel bash /src/packaging/linux/build-arch.sh
+          ls -l dist
+      - name: Upload
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/*.pkg.tar.zst --clobber --repo "$GITHUB_REPOSITORY"
+
+  checksums:
+    name: Checksums
+    needs: [plan, windows, macos, linux, arch]
+    if: github.event.release.tag_name || inputs.tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Write SHA256SUMS for everything on the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir files && cd files
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY"
+          rm -f SHA256SUMS
+          sha256sum * | tee ../SHA256SUMS
+          [ "$(wc -l < ../SHA256SUMS)" -ge 7 ]
+          gh release upload "$TAG" ../SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"

@@ -5,8 +5,16 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from ..catalog import event_title
+from ..games_live import in_words, profile_of, settings_for
+
 # kind: ok | warn | error | off  (drives the dot / card accent colour)
 Status = tuple[str, str, str]  # (headline, detail, kind)
+
+
+def _count(number: int, unit: str) -> str:
+    plural = "es" if unit.endswith("ch") else "s"
+    return f"{number} {unit}{'' if number == 1 else plural}"
 
 
 def format_ago(timestamp: float, now: float | None = None) -> str:
@@ -14,12 +22,20 @@ def format_ago(timestamp: float, now: float | None = None) -> str:
     if seconds < 10:
         return "just now"
     if seconds < 60:
-        return f"{int(seconds)}s ago"
+        return f"{_count(int(seconds), 'second')} ago"
     if seconds < 3600:
-        return f"{int(seconds // 60)}m ago"
+        return f"{_count(int(seconds // 60), 'minute')} ago"
     if seconds < 86400:
-        return f"{int(seconds // 3600)}h ago"
-    return f"{int(seconds // 86400)}d ago"
+        return f"{_count(int(seconds // 3600), 'hour')} ago"
+    return f"{_count(int(seconds // 86400), 'day')} ago"
+
+
+def format_span(seconds: float) -> str:
+    """A buffer length in words: "60 seconds", "2 minutes", "90 seconds"."""
+    total = max(0, int(seconds))
+    if total >= 120 and total % 60 == 0:
+        return _count(total // 60, "minute")
+    return _count(total, "second")
 
 
 def format_duration(seconds: float) -> str:
@@ -39,95 +55,92 @@ def format_bytes(num: int | float) -> str:
 
 
 def describe_recorder(status: dict[str, Any] | None, cfg: dict[str, Any], *, starting: bool = False) -> Status:
-    """Replay-buffer headline for the sidebar and overview card."""
+    """What the replay buffer is doing, for the recorder strip and its status panel."""
     rec = cfg.get("recorder", {})
     seconds = int((status or {}).get("recorder", {}).get("replay_seconds") or rec.get("replay_seconds", 60))
-    profile = f"{rec.get('fps', 60)} fps · {rec.get('codec', 'h264')}"
     if status is None:
         if starting:
-            return "Starting…", "Launching the replay buffer", "warn"
-        return "Stopped", "Start the replay buffer to capture clips", "off"
+            return "Starting", "Getting the recorder ready.", "warn"
+        return "Off", f"Turn it on to keep the last {format_span(seconds)} of your game ready to save.", "off"
     recorder = status.get("recorder", {})
     state = str(recorder.get("state") or "starting")
     if status.get("stale"):
-        return "Not responding", "The background engine stopped reporting", "error"
+        return "Not responding", "The background recorder stopped answering. Turn it off and on again.", "error"
     if state == "recording":
-        return "Recording", f"Keeping the last {seconds}s · {profile}", "ok"
+        return "Ready", f"Keeping the last {format_span(seconds)}, {rec.get('fps', 60)} frames per second.", "ok"
     if state == "waiting_for_game":
-        return "Waiting for a game", "Starts automatically when a game launches", "warn"
+        return "Waiting for a game", "Recording starts by itself when you launch one.", "warn"
     if state == "error":
-        first = str(recorder.get("error") or "Recorder failed to start").strip().splitlines()
-        return "Recorder error", (first[-1] if first else "Recorder failed to start")[:110], "error"
-    return "Starting…", "Launching the replay buffer", "warn"
+        first = str(recorder.get("error") or "The recorder failed to start").strip().splitlines()
+        return "Recorder error", (first[-1] if first else "The recorder failed to start")[:140], "error"
+    return "Starting", "Getting the recorder ready.", "warn"
+
+
+def playing(status: dict[str, Any] | None) -> str:
+    """The game that is being played right now, or ''."""
+    return str(((status or {}).get("game") or {}).get("name") or "")
 
 
 def describe_autoclip(status: dict[str, Any] | None, cfg: dict[str, Any]) -> Status:
-    """Auto-clip headline that says exactly which sources are live and what they are waiting for."""
-    ac = cfg.get("autoclip", {})
-    if not ac.get("enabled", True):
-        return "Off", "Turn it on in Settings → Auto-clip", "off"
+    """Whether plays are being caught, and what that is waiting for."""
+    if not cfg.get("autoclip", {}).get("enabled", True):
+        return "Off", "Turn on auto-clipping in Settings to catch your plays by themselves.", "off"
     if status is None:
-        return "Idle", "Runs together with the replay buffer", "off"
+        return "Paused", "Runs together with the replay buffer.", "off"
 
-    engine = status.get("autoclip", {})
-    gsi = engine.get("gsi", {})
-    live: list[str] = []
-    problems: list[str] = []
-    waiting = ""
-
-    if gsi.get("enabled"):
-        if gsi.get("listening"):
-            live.append("CS2 / Dota 2")
-            if not gsi.get("last_payload_at"):
-                waiting = "Waiting for CS2 or Dota 2 data. Install the CS2 config in Settings if you play it."
-        elif gsi.get("error"):
-            problems.append(str(gsi["error"]))
-    for watcher in engine.get("watchers", []):
-        live.append(str(watcher.get("name") or "Game log"))
-    audio = engine.get("audio", {})
-    if audio.get("enabled"):
-        if audio.get("running"):
-            live.append("Audio spikes")
-        elif audio.get("error"):
-            problems.append(str(audio["error"]))
+    engine = status.get("autoclip") or {}
+    problems = [str(part["error"]) for part in (engine.get("gsi") or {}, engine.get("audio") or {}) if part.get("enabled") and part.get("error")]
+    source = engine.get("source") or {}
+    if source.get("problem"):
+        problems.insert(0, str(source["problem"]))
+    if problems:
+        return "Needs attention", problems[0][:140], "error"
 
     last = engine.get("last_event")
+    recap = ""
     if last:
-        game = f" · {last['game']}" if last.get("game") else ""
         ago = format_ago(float(last.get("timestamp", 0.0)))
-        recap = f"Last: {last.get('label', 'Highlight')}{game} · {ago}"
-    else:
-        recap = ""
+        recap = f"Last one: {event_title(str(last.get('label') or 'Highlight')).lower()}, {ago}."
+    game = playing(status)
+    if not game:
+        return "On", recap or "Starts by itself with your next game.", "ok"
+    settings, profile = settings_for(cfg, game), profile_of(game)
+    if not settings.enabled:
+        return f"Off in {game}", "You can turn it on for this game in Settings.", "off"
+    if not settings.catches_anything():
+        return f"Nothing chosen for {game}", "Tell Clipz in Settings what counts as a play in this game.", "warn"
+    if profile is not None and source and not source.get("heard_at") and not engine.get("cues"):
+        return f"Waiting for {game}", (profile.setup or "The game reports your plays once a match has started.")[:140], "warn"
+    return f"On in {game}", recap or f"Catching {_lower(in_words(settings))}.", "ok"
 
-    if problems:
-        return "Needs attention", problems[0][:110], "error"
-    if not live:
-        return "No active source", "Enable game-state, a log watcher, or audio spikes in Settings", "warn"
-    detail = recap or waiting or "Listening: " + ", ".join(live)
-    return "Listening", detail[:120], "ok"
+
+def _lower(text: str) -> str:
+    return text[:1].lower() + text[1:]
 
 
 def describe_hotkeys(enabled: bool, summary: str, states: dict[str, Any]) -> Status:
-    """Hotkey card text from the GlobalHotkeys facade state."""
+    """Whether the hotkeys reach Clipz from inside a game."""
     if not enabled:
-        return "In-app only", "Enable system-wide hotkeys in Settings → Shortcuts", "off"
+        return "Only in Clipz", "Turn on system-wide hotkeys so they also work inside your games.", "off"
     bad = [s for s in states.values() if getattr(s, "status", "") in {"error", "conflict"}]
     active = [s for s in states.values() if getattr(s, "status", "") in {"active", "pending"}]
     if bad and not active:
-        return "Unavailable", str(getattr(bad[0], "detail", "") or summary)[:110], "error"
+        return "Unavailable", str(getattr(bad[0], "detail", "") or summary)[:140], "error"
     if bad:
-        return f"{len(active)} active", f"{len(bad)} need attention. See Settings → Shortcuts", "warn"
-    return f"{len(active)} system-wide", summary, "ok" if active else "off"
+        return "Partly working", f"{len(active)} work in games, {len(bad)} need attention. See Hotkeys in Settings.", "warn"
+    if not active:
+        return "None set", "Choose your keys under Hotkeys in Settings.", "off"
+    return "Work in games", f"{_count(len(active), 'hotkey')} registered with your system.", "ok"
 
 
 def live_report(status: dict[str, Any] | None, cfg: dict[str, Any], hotkey_lines: list[str]) -> str:
     """Plain-text snapshot of the background engine, auto-clip sources and hotkeys."""
     lines = ["Background engine", "-" * 17]
     if status is None:
-        lines.append("  Not running. Start the replay buffer from the sidebar.")
+        lines.append("  Not running. Press Turn on at the top of the window to start the replay buffer.")
     else:
         recorder = status.get("recorder", {})
-        lines.append(f"  Daemon PID {status.get('pid', '?')}  ·  recorder: {recorder.get('state', 'unknown')}")
+        lines.append(f"  Process {status.get('pid', '?')}, recorder: {recorder.get('state', 'unknown')}")
         if recorder.get("game"):
             lines.append(f"  Detected game: {recorder['game']}")
         if recorder.get("error"):
@@ -147,29 +160,29 @@ def live_report(status: dict[str, Any] | None, cfg: dict[str, Any], hotkey_lines
                         if gsi.get("last_payload_at")
                         else "no game has connected yet"
                     )
-                    lines.append(f"  Game-state listener on {where}: {seen}")
+                    lines.append(f"  Game events on {where}: {seen}")
                 else:
-                    lines.append(f"  Game-state listener on {where}: NOT RUNNING ({gsi.get('error') or 'unknown error'})")
+                    lines.append(f"  Game events on {where}: NOT RUNNING ({gsi.get('error') or 'unknown error'})")
             else:
-                lines.append("  Game-state listener: disabled")
+                lines.append("  Game events: switched off")
             for watcher in engine.get("watchers", []):
                 found = "found" if watcher.get("exists") else "waiting for the file to appear"
                 lines.append(
-                    f"  Log watcher “{watcher.get('name')}”: {found}, {watcher.get('matches', 0)} match(es)"
+                    f"  Log watcher “{watcher.get('name')}”: {found}, {_count(int(watcher.get('matches', 0)), 'match')}"
                     + (f" [{watcher['error']}]" if watcher.get("error") else "")
                 )
             audio = engine.get("audio", {})
             if audio.get("enabled"):
                 state = "listening" if audio.get("running") else f"not running ({audio.get('error') or 'starting'})"
-                lines.append(f"  Audio spike trigger: {state}")
+                lines.append(f"  Loud moments: {state}")
             last = engine.get("last_event")
             if last:
                 lines.append(
-                    f"  Last auto-clip: {last.get('label')} · {last.get('game') or 'game'} · "
-                    f"{format_ago(float(last.get('timestamp', 0.0)))}  ({engine.get('events', 0)} total)"
+                    f"  Last auto-clip: {last.get('label')} in {last.get('game') or 'a game'}, "
+                    f"{format_ago(float(last.get('timestamp', 0.0)))} ({engine.get('events', 0)} in total)"
                 )
             else:
-                lines.append("  No auto-clip has fired yet this session.")
+                lines.append("  Nothing has been clipped automatically yet this session.")
     lines += ["", "Hotkeys", "-" * 7]
     lines.extend(f"  {row}" for row in (hotkey_lines or ["No hotkey information yet."]))
     return "\n".join(lines)

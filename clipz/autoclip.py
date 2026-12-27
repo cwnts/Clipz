@@ -1,8 +1,11 @@
-"""Auto-clipping engine: CS2/Dota2 local GSI listener, game log regex watcher, and PipeWire audio spike detector."""
+"""Automatic clips: listens to the games, to logs and to the microphone, and asks for a clip when something happens.
+
+`moments` decides what belongs in one clip, and `gamestate` listens to Counter-Strike 2 and Dota 2 at all times. Every
+other game has a listener in `games_live`, which runs only while that game does.
+"""
 
 from __future__ import annotations
 
-import json
 import math
 import re
 import shutil
@@ -11,26 +14,42 @@ import subprocess
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from .config import expand_path
+from . import macos, sysinfo
+from .config import DEFAULT_CONFIG, expand_path
+from .games import canonical_game
+from .games_live import profile_of, settings_for
+from .games_live.base import Play, RunningGame, Source
+from .games_live.files import LogFile
+from .games_live.sources import open_sources
+from .gamestate import (
+    CS2GSIAnalyzer,
+    Dota2GSIAnalyzer,
+    GameStateListener,
+    generate_cs2_gsi_config,
+    generate_dota2_gsi_config,
+    install_cs2_gsi_config,
+)
+from .moments import ClipRequest, Collector, buffer_seconds, remember
 
-
-def _as_int(value: Any) -> int:
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-def _as_dict(value: Any) -> dict[str, Any]:
-    return value if isinstance(value, dict) else {}
+__all__ = [
+    "AutoClipEngine",
+    "CS2GSIAnalyzer",
+    "CooldownGate",
+    "Dota2GSIAnalyzer",
+    "LogRuleMatcher",
+    "calculate_pcm16_rms_db",
+    "generate_cs2_gsi_config",
+    "generate_dota2_gsi_config",
+    "install_cs2_gsi_config",
+]
 
 
 class CooldownGate:
-    """Thread-safe cooldown tracker preventing rapid duplicate auto-clips."""
+    """Lets something through only so often."""
 
     def __init__(self, cooldown_seconds: float) -> None:
         self.cooldown_seconds = max(0.0, float(cooldown_seconds))
@@ -44,173 +63,6 @@ class CooldownGate:
                 return False
             self._last_trigger = t
             return True
-
-
-class CS2GSIAnalyzer:
-    """Stateful analyzer for Counter-Strike 2 Game State Integration JSON payloads.
-
-    One highlight per round: kills (and your own bomb defuse) are tracked while the round plays, and a single
-    event is produced when the round ends. Its clip window runs from PRE_ROLL seconds before the round's first
-    event to POST_ROLL seconds after its last one.
-    """
-
-    PRE_ROLL = 5.0
-    POST_ROLL = 5.0
-
-    def __init__(self, min_multikill: int = 3, clip_defuse: bool = True) -> None:
-        self.min_multikill = max(2, min_multikill)
-        self.clip_defuse = clip_defuse
-        self._last_round_phase: str = ""
-        self._last_bomb_state: str = ""
-        self._last_seen_kills = 0
-        self._round_done = False  # the current round was already turned into an event (or ignored)
-        self._reset_round()
-
-    def _reset_round(self) -> None:
-        self._kills = 0
-        self._first_kill_at: float | None = None
-        self._last_kill_at: float | None = None
-        self._defused_at: float | None = None
-
-    def _finish_round(self, game: str, now: float) -> tuple[str, str, float, float] | None:
-        qualifies_kills = self._kills >= self.min_multikill and self._first_kill_at is not None
-        defused_at = self._defused_at
-        first_kill_at, last_kill_at, kills = self._first_kill_at, self._last_kill_at, self._kills
-        self._reset_round()
-        if not qualifies_kills and defused_at is None:
-            return None
-        times = [t for t in (first_kill_at, last_kill_at) if qualifies_kills and t is not None]
-        if defused_at is not None:
-            times.append(defused_at)
-        window_start = min(times) - self.PRE_ROLL
-        window_end = max(times) + self.POST_ROLL
-        if qualifies_kills:
-            labels = {2: "DoubleKill", 3: "TripleKill", 4: "QuadKill", 5: "Ace"}
-            label = labels.get(kills, f"{kills}K")
-        else:
-            label = "BombDefuse"
-        return game, label, window_start, window_end
-
-    def inspect(
-        self, payload: dict[str, Any], now: float | None = None
-    ) -> tuple[str, str, float, float] | None:
-        """Return (game, label, window_start, window_end) (epoch seconds) when a round with a highlight ends."""
-        now = time.time() if now is None else now
-        provider = _as_dict(payload.get("provider"))
-        app_name = str(provider.get("name") or "Counter-Strike 2")
-        player = _as_dict(payload.get("player"))
-        state = _as_dict(player.get("state"))
-        round_info = _as_dict(payload.get("round"))
-
-        # While dead or spectating, CS2 reports the observed player. Never clip someone else's play.
-        provider_id = str(provider.get("steamid") or "")
-        player_id = str(player.get("steamid") or "")
-        if provider_id and player_id and provider_id != player_id:
-            return None
-
-        event: tuple[str, str, float, float] | None = None
-        phase = str(round_info.get("phase") or "")
-        round_kills = _as_int(state.get("round_kills"))
-        new_round = (phase == "freezetime" and self._last_round_phase != "freezetime") or round_kills < self._last_seen_kills
-        if new_round:
-            if not self._round_done:
-                # A new round began without us seeing the previous one end: close it out now.
-                event = self._finish_round(app_name, now)
-            self._reset_round()
-            self._round_done = False
-        self._last_seen_kills = round_kills
-
-        if not self._round_done:
-            if round_kills > self._kills:
-                if self._kills == 0:
-                    self._first_kill_at = now
-                self._last_kill_at = now
-                self._kills = round_kills
-            bomb_state = str(round_info.get("bomb") or "")
-            if bomb_state == "defused" and self._last_bomb_state != "defused" and self.clip_defuse:
-                # Only a defuse CS2 explicitly attributes to you counts, never a teammate's or an enemy's.
-                defuser = str(_as_dict(payload.get("bomb")).get("player") or "")
-                if provider_id and defuser == provider_id and self._defused_at is None:
-                    self._defused_at = now
-            if phase == "over":
-                event = self._finish_round(app_name, now) or event
-                self._round_done = True
-        self._last_bomb_state = str(round_info.get("bomb") or "")
-        self._last_round_phase = phase
-        return event
-
-
-class Dota2GSIAnalyzer:
-    """Stateful analyzer for Dota 2 Game State Integration JSON payloads."""
-
-    def __init__(self, min_kill_streak: int = 3) -> None:
-        self.min_kill_streak = max(1, min_kill_streak)
-        self._last_kill_streak: int = 0
-
-    def inspect(self, payload: dict[str, Any]) -> tuple[str, str] | None:
-        player = _as_dict(payload.get("player"))
-        streak = _as_int(player.get("kill_streak"))
-        if streak >= self.min_kill_streak and streak > self._last_kill_streak:
-            self._last_kill_streak = streak
-            names = {3: "KillingSpree", 4: "Dominating", 5: "MegaKill", 6: "Unstoppable", 7: "WickedSick", 8: "MonsterKill", 9: "Godlike", 10: "BeyondGodlike"}
-            return "Dota 2", names.get(streak, f"Streak{streak}")
-        if streak < self._last_kill_streak:
-            self._last_kill_streak = streak
-        return None
-
-
-def generate_cs2_gsi_config(host: str = "127.0.0.1", port: int = 7421) -> str:
-    """Generate a ready-to-drop Valve KeyValues GSI config for Counter-Strike 2."""
-    return f'''"Clipz Auto-Clipper"
-{{
-    "uri" "http://{host}:{port}/gsi"
-    "timeout" "5.0"
-    "buffer" "0.1"
-    "throttle" "0.2"
-    "heartbeat" "30.0"
-    "data"
-    {{
-        "provider" "1"
-        "map" "1"
-        "round" "1"
-        "player_id" "1"
-        "player_state" "1"
-        "player_match_stats" "1"
-    }}
-}}
-'''
-
-
-def generate_dota2_gsi_config(host: str = "127.0.0.1", port: int = 7421) -> str:
-    """Generate a ready-to-drop Valve KeyValues GSI config for Dota 2 (needs the -gamestateintegration launch option)."""
-    return f'''"Clipz Auto-Clipper"
-{{
-    "uri" "http://{host}:{port}/gsi"
-    "timeout" "5.0"
-    "buffer" "0.1"
-    "throttle" "0.2"
-    "heartbeat" "30.0"
-    "data"
-    {{
-        "provider" "1"
-        "map" "1"
-        "player" "1"
-        "hero" "1"
-        "abilities" "1"
-        "items" "1"
-    }}
-}}
-'''
-
-
-def install_cs2_gsi_config(target_dir: Path, host: str = "127.0.0.1", port: int = 7421) -> Path:
-    """Write the Clipz GSI config into a CS2 cfg folder and retire the pre-rename duplicate."""
-    target_dir.mkdir(parents=True, exist_ok=True)
-    out = target_dir / "gamestate_integration_clipz.cfg"
-    out.write_text(generate_cs2_gsi_config(host, port), encoding="utf-8")
-    # The old CachyClip config posts the same events to the same port, doubling every payload.
-    (target_dir / "gamestate_integration_cachyclip.cfg").unlink(missing_ok=True)
-    return out
 
 
 class LogRuleMatcher:
@@ -250,206 +102,190 @@ def calculate_pcm16_rms_db(pcm_bytes: bytes) -> float:
     return round(20.0 * math.log10(max(rms, 1e-6)), 2)
 
 
-class AutoClipEngine:
-    """Runs enabled auto-clip watchers in lightweight background daemon threads."""
+def _comes_with_clipz(watcher: dict[str, Any]) -> bool:
+    """Whether a log watcher is one that every player has, and not one that they have made or changed."""
+    own = ("name", "rules")
+    return any(all(watcher.get(key) == each[key] for key in own) for each in DEFAULT_CONFIG["autoclip"]["log_watchers"])
 
-    def __init__(
-        self,
-        cfg: dict[str, Any],
-        on_trigger: Callable[..., None],
-    ) -> None:
-        self.cfg = cfg
-        self.ac = cfg.get("autoclip", {})
-        self.on_trigger = on_trigger
-        self.gate = CooldownGate(float(self.ac.get("cooldown_seconds", 15)))
-        self.delay_sec = max(0.0, float(self.ac.get("post_event_delay_seconds", 4)))
-        self._stop_event = threading.Event()
-        self._threads: list[threading.Thread] = []
-        self._gsi_server: ThreadingHTTPServer | None = None
-        # Live state surfaced to the desktop app through the daemon status file.
-        self._gsi_state: dict[str, Any] = {"listening": False, "error": "", "last_payload_at": 0.0, "last_game": ""}
-        self._watcher_states: list[dict[str, Any]] = []
-        self._audio_state: dict[str, Any] = {"running": False, "error": ""}
+
+class AutoClipEngine:
+    """Everything that notices plays. It runs in threads of its own, and nothing that goes wrong here stops the recorder."""
+
+    _TICK = 0.25
+    _SILENCE = 120.0  # Counter-Strike 2 and Dota 2 report every 30 seconds at least, but take a while to start
+
+    def __init__(self, cfg: dict[str, Any], on_trigger: Callable[[ClipRequest], None]) -> None:
+        self.cfg, self.on_trigger = cfg, on_trigger
+        self.ac: dict[str, Any] = cfg.get("autoclip", {})
+        self.hold = buffer_seconds(cfg)  # how many seconds the replay buffer has to hold for the game that is running
         self.last_event: dict[str, Any] | None = None
         self.events_fired = 0
-
-    def status(self) -> dict[str, Any]:
-        """Snapshot of every auto-clip source for the desktop app and diagnostics."""
-        return {
-            "enabled": bool(self.ac.get("enabled", True)),
-            "gsi": {
-                "enabled": bool(self.ac.get("gsi_enabled", True)),
-                "host": str(self.ac.get("gsi_host", "127.0.0.1")),
-                "port": _as_int(self.ac.get("gsi_port", 7421)),
-                **self._gsi_state,
-            },
-            "watchers": [dict(w) for w in self._watcher_states],
-            "audio": {"enabled": bool(self.ac.get("audio_spike_enabled", False)), **self._audio_state},
-            "last_event": dict(self.last_event) if self.last_event else None,
-            "events": self.events_fired,
-        }
-
-    def _fire(self, game: str, label: str, window: tuple[float, float] | None = None) -> None:
-        """`window` is the (start, end) epoch time the saved clip must cover; without one, the usual delay applies."""
-        if not self.gate.allow():
-            return
-
-        def _delayed() -> None:
-            if window is None:
-                if self.delay_sec > 0 and self._stop_event.wait(self.delay_sec):
-                    return
-            else:
-                # Make sure the recorder has footage up to the end of the window before saving.
-                if self._stop_event.wait(max(0.0, window[1] + 1.0 - time.time())):
-                    return
-            self.last_event = {"game": game, "label": label, "timestamp": time.time()}
-            self.events_fired += 1
-            if window is None:
-                self.on_trigger(game, label)
-            else:
-                saved_at = time.time()
-                # Seconds before the save moment at which the clip starts / ends.
-                self.on_trigger(game, label, saved_at - window[0], max(0.0, saved_at - window[1]))  # type: ignore[call-arg]
-
-        t = threading.Thread(target=_delayed, daemon=True)
-        t.start()
-
-    def _start_gsi_server(self) -> None:
-        host = str(self.ac.get("gsi_host", "127.0.0.1"))
-        port = int(self.ac.get("gsi_port", 7421))
-        cs2 = CS2GSIAnalyzer(
-            min_multikill=int(self.ac.get("gsi_min_multikill", 3)),
-            clip_defuse=bool(self.ac.get("gsi_clip_bomb_defuse", True)),
-        )
-        dota2 = Dota2GSIAnalyzer(
+        self.gate = CooldownGate(float(self.ac.get("cooldown_seconds", 15)))
+        self._game: RunningGame | None = None
+        self._sources: list[Source] = []
+        self._collectors: dict[str, Collector] = {}
+        self._lock = threading.Lock()  # for the collectors, which every source reports to from its own thread
+        self._stopping = threading.Event()
+        self._loud_stop: threading.Event | None = None  # there while the microphone is being listened to
+        self._watchers: list[dict[str, Any]] = []
+        self._audio_state: dict[str, Any] = {"running": False, "error": ""}
+        self._game_state = GameStateListener(
+            str(self.ac.get("gsi_host", "127.0.0.1")),
+            int(self.ac.get("gsi_port", 7421)),
+            self._hear,
             min_kill_streak=int(self.ac.get("gsi_dota_min_kill_streak", 3)),
         )
-        engine = self
 
-        class GSIHandler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                try:
-                    length = int(self.headers.get("Content-Length", "0"))
-                except (TypeError, ValueError):
-                    self.send_response(400)
-                    self.end_headers()
-                    return
-                if length <= 0 or length > 262144:
-                    self.send_response(400)
-                    self.end_headers()
-                    return
-                raw = self.rfile.read(length)
-                try:
-                    payload = json.loads(raw.decode("utf-8", errors="ignore"))
-                except json.JSONDecodeError:
-                    self.send_response(400)
-                    self.end_headers()
-                    return
-                if not isinstance(payload, dict):
-                    self.send_response(400)
-                    self.end_headers()
-                    return
+    # -------------------------------------------------------------- start and stop
 
-                provider = _as_dict(payload.get("provider"))
-                engine._gsi_state["last_payload_at"] = time.time()
-                engine._gsi_state["last_game"] = str(provider.get("name") or "")
-                event: tuple[str, str] | None = None
-                if _as_int(provider.get("appid")) == 570:
-                    event = dota2.inspect(payload)
-                else:
-                    event = cs2.inspect(payload)
-                if event:
-                    engine._fire(event[0], event[1], (event[2], event[3]) if len(event) == 4 else None)
+    def start(self) -> None:
+        if not self.ac.get("enabled", True):
+            return
+        self._run(self._keep_saving, name="clipz-moments")
+        if self.ac.get("gsi_enabled", True):
+            self._game_state.start()
+        for watcher in self.ac.get("log_watchers", []):
+            if watcher.get("enabled", False):
+                self._start_watcher(watcher)
+        self._listen_for_loud_moments(bool(self.ac.get("audio_spike_enabled", False)))
 
-                self.send_response(200)
-                self.end_headers()
+    @staticmethod
+    def _run(work: Callable[..., None], *arguments: Any, name: str) -> None:
+        threading.Thread(target=work, args=arguments, daemon=True, name=name).start()
 
-            def log_message(self, format: str, *args: Any) -> None:
+    def stop(self) -> None:
+        """Stop listening, and save what has been caught until now."""
+        for source in self._sources:
+            source.stop()
+        self._game_state.stop()
+        self._listen_for_loud_moments(False)
+        self._stopping.set()
+        with self._lock:
+            now = time.time()
+            last = [request for collector in self._collectors.values() for request in collector.finish(now)]
+        self._save(last)
+
+    def follow(self, game: RunningGame | None) -> None:
+        """Listen to the game that is being played now, and no longer to the one before."""
+        before = self._game
+        if (before and (before.name, before.pid)) == (game and (game.name, game.pid)):
+            return
+        for source in self._sources:
+            source.stop()
+        self._game, self._sources = game, []
+        if before and (game is None or game.name != before.name):
+            with self._lock:
+                collector = self._collectors.get(before.name)
+                last = collector.finish(time.time()) if collector else []
+            self._save(last)
+        self.hold = buffer_seconds(self.cfg, game.name if game else "")
+        if not self.ac.get("enabled", True):
+            return
+        settings = settings_for(self.cfg, game.name if game else "")
+        if game:
+            try:
+                self._sources = open_sources(settings, game, lambda play: self._hear(game.name, [play]))
+                for source in self._sources:
+                    source.start()
+            except Exception as exc:  # noqa: BLE001 (one game that Clipz can't listen to is no reason to stop recording)
+                print(f"[clipz] Clipz cannot listen to {game.name}: {exc}", file=sys.stderr, flush=True)
+        loud_here = game is not None and settings.enabled and settings.loud
+        self._listen_for_loud_moments(loud_here or bool(self.ac.get("audio_spike_enabled", False)))
+
+    # -------------------------------------------------------------- from plays to clips
+
+    def _hear(self, game: str, plays: Iterable[Play], busy_until: float | None = None) -> None:
+        """Take in what has just happened in `game`, which goes on as one moment until `busy_until`."""
+        with self._lock:
+            now, name = time.time(), canonical_game(game)
+            if name not in self._collectors:
+                self._collectors[name] = Collector(self.cfg, name)
+            collector = self._collectors[name]
+            for play in plays:
+                remember(play.at, name, collector.label(play), collector.rank(play))
+                collector.add(play, now)
+            if busy_until is not None:  # after the plays: the last kill of a round arrives together with its end
+                collector.busy_until = busy_until
+
+    def _keep_saving(self) -> None:
+        while not self._stopping.wait(self._TICK):
+            with self._lock:
+                now = time.time()
+                due = [request for collector in self._collectors.values() for request in collector.due(now)]
+            self._save(due)
+
+    def _save(self, requests: list[ClipRequest]) -> None:
+        for request in requests:
+            self.last_event = {"game": request.game, "label": request.trigger, "timestamp": time.time()}
+            self.events_fired += 1
+            try:
+                self.on_trigger(request)
+            except Exception as exc:  # noqa: BLE001 (the next clip may work again)
+                print(f"[clipz] {request.trigger} could not be saved: {exc}", file=sys.stderr, flush=True)
+
+    # -------------------------------------------------------------- logs
+
+    def _start_watcher(self, watcher: dict[str, Any]) -> None:
+        state: dict[str, Any] = {
+            "name": str(watcher.get("name") or "Watcher"),
+            "game": canonical_game(str(watcher.get("game") or "")),
+            "path": str(watcher.get("path") or ""),
+            "exists": False,
+            "matches": 0,
+            "error": "",
+        }
+        self._watchers.append(state)
+        self._run(self._watch_log, watcher, state, name=f"clipz-log-{state['name']}")
+
+    def _watch_log(self, watcher: dict[str, Any], state: dict[str, Any]) -> None:
+        path = expand_path(state["path"])
+        game = state["game"] or state["name"]
+        matcher = LogRuleMatcher(game, list(watcher.get("rules", [])))
+        if matcher.invalid:
+            state["error"] = "This pattern is not valid: " + matcher.invalid[0]
+        if not matcher.compiled:
+            state["error"] = state["error"] or "There is no rule to look for"
+            return
+        replaceable = _comes_with_clipz(watcher)
+        log = LogFile(path)
+        while True:
+            for line in log.new_lines():
+                label = matcher.match_line(line)
+                if label is None or (replaceable and self._listens_to(game)):
+                    continue
+                state["matches"] += 1
+                if self.gate.allow():
+                    self._hear(game, [Play("log", time.time(), label)])
+            state["exists"] = path.is_file()
+            if self._stopping.wait(0.5):
                 return
 
-        try:
-            self._gsi_server = ThreadingHTTPServer((host, port), GSIHandler)
-        except OSError as exc:
-            # Never let a busy port take the replay buffer down with it.
-            self._gsi_state["error"] = f"Cannot listen on {host}:{port} ({exc.strerror or exc})"
-            print(f"[clipz] Game-state listener unavailable: {self._gsi_state['error']}", file=sys.stderr, flush=True)
+    def _listens_to(self, game: str) -> bool:
+        """Whether the game has a listener of its own right now, which knows more than a rule for its log."""
+        return any(source.profile.name == game and source.profile.source != "screen" for source in list(self._sources))
+
+    # -------------------------------------------------------------- loud moments
+
+    def _listen_for_loud_moments(self, wanted: bool) -> None:
+        if wanted == (self._loud_stop is not None):
             return
-        self._gsi_state["listening"] = True
-        t = threading.Thread(target=self._gsi_server.serve_forever, daemon=True, name="clipz-gsi")
-        t.start()
-        self._threads.append(t)
+        if self._loud_stop is not None:
+            self._loud_stop.set()
+            self._loud_stop = None
+        else:
+            self._loud_stop = threading.Event()
+            self._run(self._watch_audio_spikes, self._loud_stop, name="clipz-loud")
 
-    def _watch_log_file(self, watcher_cfg: dict[str, Any], state: dict[str, Any]) -> None:
-        path = expand_path(str(watcher_cfg.get("path", "")))
-        game = str(watcher_cfg.get("game") or watcher_cfg.get("name") or "Game")
-        matcher = LogRuleMatcher(game, list(watcher_cfg.get("rules", [])))
-        if matcher.invalid:
-            state["error"] = "Invalid pattern: " + matcher.invalid[0]
-        if not matcher.compiled:
-            state["error"] = state["error"] or "No valid event rules"
-            return
+    def _hear_a_loud_moment(self) -> None:
+        if self.gate.allow():
+            label, game = str(self.ac.get("audio_spike_label") or "AudioSpike"), self._game
+            self._hear(game.name if game else "", [Play("loud", time.time(), label)])
 
-        last_inode: int | None = None
-        offset = 0
-        was_missing = False
-        while not self._stop_event.is_set():
-            if path.is_file():
-                state["exists"] = True
-                try:
-                    st = path.stat()
-                    if last_inode is None:
-                        # A log that already existed is tailed from its end so old lines never trigger
-                        # clips; one that appears after startup (a game launching) is read from the top.
-                        last_inode = st.st_ino
-                        offset = 0 if was_missing else st.st_size
-                    elif st.st_ino != last_inode or st.st_size < offset:
-                        last_inode = st.st_ino
-                        offset = 0
-
-                    if st.st_size > offset:
-                        with path.open("r", encoding="utf-8", errors="ignore") as fh:
-                            fh.seek(offset)
-                            while True:
-                                line_start = fh.tell()
-                                line = fh.readline()
-                                if not line:
-                                    break
-                                if not line.endswith("\n"):
-                                    # The game is mid-write; read this line again once it is complete.
-                                    offset = line_start
-                                    break
-                                offset = fh.tell()
-                                matched = matcher.match_line(line)
-                                if matched:
-                                    state["matches"] = int(state.get("matches", 0)) + 1
-                                    self._fire(game, matched)
-                except OSError:
-                    pass
-            else:
-                state["exists"] = False
-                was_missing = True
-            self._stop_event.wait(0.5)
-
-    def _watch_audio_spikes(self) -> None:
+    def _watch_audio_spikes(self, stop: threading.Event) -> None:
         threshold_db = float(self.ac.get("audio_spike_threshold_db", -6.0))
         duration_ms = max(50, int(self.ac.get("audio_spike_duration_ms", 250)))
-        source = str(self.ac.get("audio_spike_source", "@DEFAULT_AUDIO_SOURCE@"))
-
-        cmd: list[str] | None = None
-        if shutil.which("pw-record"):
-            cmd = ["pw-record", "--format=s16", "--rate=16000", "--channels=1"]
-            if source and source != "@DEFAULT_AUDIO_SOURCE@":
-                cmd.extend(["--target", source])
-            cmd.append("-")
-        elif shutil.which("parec"):
-            device = "@DEFAULT_SOURCE@" if source in ("", "@DEFAULT_AUDIO_SOURCE@") else source
-            cmd = ["parec", "--format=s16le", "--rate=16000", "--channels=1", f"--device={device}"]
+        cmd = self._microphone_command(stop)
         if not cmd:
-            self._audio_state["error"] = (
-                "Audio spike clipping isn't available on Windows yet"
-                if sys.platform == "win32"
-                else "Install pipewire (pw-record) or pulseaudio-utils (parec)"
-            )
             return
 
         # 100ms chunks at 16kHz 16-bit mono = 3200 bytes
@@ -457,26 +293,27 @@ class AutoClipEngine:
         needed_chunks = max(1, math.ceil(duration_ms / 100))
         hot_chunks = 0
 
+        # The helper on macOS ends when its input closes, so it can never be left behind.
+        feed = subprocess.PIPE if sysinfo.IS_MACOS else subprocess.DEVNULL
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            proc = subprocess.Popen(cmd, stdin=feed, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except OSError as exc:
-            self._audio_state["error"] = f"Unable to start {cmd[0]}: {exc}"
+            self._audio_state["error"] = f"{Path(cmd[0]).name} did not start: {exc}"
             return
         self._audio_state["running"] = True
         try:
             assert proc.stdout is not None
-            while not self._stop_event.is_set():
+            while not stop.is_set():
                 buf = proc.stdout.read(chunk_bytes)
                 if not buf:
-                    self._audio_state["error"] = "Audio capture stopped unexpectedly"
+                    self._audio_state["error"] = "The microphone stopped unexpectedly"
                     break
-                db = calculate_pcm16_rms_db(buf)
-                if db >= threshold_db:
-                    hot_chunks += 1
-                    if hot_chunks >= needed_chunks:
-                        self._fire("", str(self.ac.get("audio_spike_label") or "AudioSpike"))
-                        hot_chunks = 0
-                else:
+                if calculate_pcm16_rms_db(buf) < threshold_db:
+                    hot_chunks = 0
+                    continue
+                hot_chunks += 1
+                if hot_chunks >= needed_chunks:
+                    self._hear_a_loud_moment()
                     hot_chunks = 0
         finally:
             self._audio_state["running"] = False
@@ -486,40 +323,80 @@ class AutoClipEngine:
             except subprocess.TimeoutExpired:
                 proc.kill()
 
-    def start(self) -> None:
-        if not self.ac.get("enabled", True):
-            return
-        if self.ac.get("gsi_enabled", True):
-            self._start_gsi_server()
-        for watcher in self.ac.get("log_watchers", []):
-            if not watcher.get("enabled", False):
-                continue
-            state: dict[str, Any] = {
-                "name": str(watcher.get("name") or "Watcher"),
-                "game": str(watcher.get("game") or ""),
-                "path": str(watcher.get("path") or ""),
-                "exists": False,
-                "matches": 0,
-                "error": "",
-            }
-            self._watcher_states.append(state)
-            t = threading.Thread(
-                target=self._watch_log_file,
-                args=(watcher, state),
-                daemon=True,
-                name=f"clipz-log-{state['name']}",
-            )
-            t.start()
-            self._threads.append(t)
-        if self.ac.get("audio_spike_enabled", False):
-            t = threading.Thread(target=self._watch_audio_spikes, daemon=True, name="clipz-audio-spike")
-            t.start()
-            self._threads.append(t)
+    def _microphone_command(self, stop: threading.Event) -> list[str]:
+        """What prints the sound of the microphone. Without it, the state says why."""
+        source = str(self.ac.get("audio_spike_source", "@DEFAULT_AUDIO_SOURCE@"))
+        usual = source in ("", "@DEFAULT_AUDIO_SOURCE@")
+        if sysinfo.IS_MACOS:
+            helper = macos.helper_path()
+            if helper:
+                command = [helper, "listen", "--rate", "16000", "--microphone", "default" if usual else source]
+                return command if self._microphone_allowed(stop) else []
+        elif shutil.which("pw-record"):
+            target = [] if usual else ["--target", source]
+            return ["pw-record", "--format=s16", "--rate=16000", "--channels=1", *target, "-"]
+        elif shutil.which("parec"):
+            device = "@DEFAULT_SOURCE@" if usual else source
+            return ["parec", "--format=s16le", "--rate=16000", "--channels=1", f"--device={device}"]
+        if sysinfo.IS_LINUX:
+            self._audio_state["error"] = "Install pipewire (pw-record) or pulseaudio-utils (parec)"
+        else:
+            self._audio_state["error"] = "Clips on loud moments are not available on this system yet"
+        return []
 
-    def stop(self) -> None:
-        self._stop_event.set()
-        if self._gsi_server:
-            self._gsi_server.shutdown()
-            self._gsi_server.server_close()
-            self._gsi_server = None
-            self._gsi_state["listening"] = False
+    def _microphone_allowed(self, stop: threading.Event) -> bool:
+        """Wait until macOS lets Clipz use the microphone. False when nobody wants to know any more."""
+        asked = False
+        while (state := macos.microphone_state()) != "allowed":
+            self._audio_state["error"] = macos.permission_help("microphone")
+            if state == "undecided" and not asked:
+                asked = True
+                macos.ask_for_microphone()
+            if stop.wait(10.0):
+                return False
+        self._audio_state["error"] = ""
+        return True
+
+    # -------------------------------------------------------------- for the app
+
+    def status(self) -> dict[str, Any]:
+        """What listens to what, and what was heard last."""
+        game = self._game
+        cues = settings_for(self.cfg, game.name).cues if game else []
+        looking = any(source.profile.source == "screen" for source in list(self._sources))
+        return {
+            "enabled": bool(self.ac.get("enabled", True)),
+            "gsi": {
+                "enabled": bool(self.ac.get("gsi_enabled", True)),
+                "host": str(self.ac.get("gsi_host", "127.0.0.1")),
+                "port": int(self.ac.get("gsi_port", 7421)),
+                **self._game_state.state,
+            },
+            "watchers": [dict(state) for state in self._watchers],
+            "audio": {
+                "enabled": bool(self.ac.get("audio_spike_enabled", False)) or self._loud_stop is not None,
+                **self._audio_state,
+            },
+            "last_event": dict(self.last_event) if self.last_event else None,
+            "events": self.events_fired,
+            "source": self._source_status(),
+            "cues": sum(cue.on for cue in cues) if looking else 0,
+        }
+
+    def _source_status(self) -> dict[str, Any] | None:
+        """How well the game that is being played can be heard, or None when nothing listens to it."""
+        game, sources = self._game, list(self._sources)
+        if game is None:
+            return None
+        if sources:
+            return {"game": game.name, **sources[0].status()}
+        profile, settings = profile_of(game.name), settings_for(self.cfg, game.name)
+        on = settings.enabled and any(settings.plays.values()) and self.ac.get("enabled", True) and self.ac.get("gsi_enabled", True)
+        if profile is None or profile.source != "valve" or not on:
+            return None
+        state = self._game_state.state
+        heard_at = state["last_payload_at"] if state["last_game"] == game.name else 0.0
+        problem = state["error"]
+        if not problem and time.time() - max(heard_at, game.since) > self._SILENCE:
+            problem = profile.setup or f"Restart {game.name} once, so that it starts to report to Clipz."
+        return {"game": game.name, "heard_at": heard_at, "problem": problem}

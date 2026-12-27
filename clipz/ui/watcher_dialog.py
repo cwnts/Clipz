@@ -14,19 +14,17 @@ class WatcherDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self._watcher = copy.deepcopy(existing or {})
         self.result_watcher: dict[str, Any] | None = None
-        self.setWindowTitle("Edit game log watcher" if existing else "Add game log watcher")
+        self.setWindowTitle("Edit game log" if existing else "Add a game log")
         self.setMinimumWidth(680)
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 20)
         layout.setSpacing(14)
 
-        heading = QtWidgets.QLabel("Game log watcher")
-        heading.setObjectName("pageTitle")
-        heading.setStyleSheet("font-size: 20px;")
+        heading = QtWidgets.QLabel("Game log")
+        heading.setObjectName("sectionTitle")
         intro = QtWidgets.QLabel(
-            "Clipz reads new lines appended to a game's log file. When a line matches one of your rules, "
-            "it saves a clip."
+            "Clipz follows a game's log file and saves a clip when a new line matches one of your rules."
         )
         intro.setObjectName("mutedText")
         intro.setWordWrap(True)
@@ -39,22 +37,25 @@ class WatcherDialog(QtWidgets.QDialog):
         self.name_input = QtWidgets.QLineEdit(str(self._watcher.get("name", "")))
         self.game_input = QtWidgets.QLineEdit(str(self._watcher.get("game", "")))
         self.path_input = QtWidgets.QLineEdit(str(self._watcher.get("path", "")))
-        self.path_input.setPlaceholderText("Path to the game's log file")
-        self.enabled_input = QtWidgets.QCheckBox("Enable this watcher")
+        self.path_input.setPlaceholderText("Where the game writes its log")
+        self.enabled_input = QtWidgets.QCheckBox("Use this log")
         self.enabled_input.setChecked(bool(self._watcher.get("enabled", True)))
-        form.addRow("Watcher name", self.name_input)
-        form.addRow("Game name", self.game_input)
-        form.addRow("Log file path", self.path_input)
+        form.addRow("Name", self.name_input)
+        form.addRow("Game", self.game_input)
+        form.addRow("Log file", self.path_input)
         form.addRow("", self.enabled_input)
         layout.addLayout(form)
 
-        rules_label = QtWidgets.QLabel("EVENT RULES  ·  case-insensitive regular expressions")
-        rules_label.setObjectName("cardCaption")
+        rules_label = QtWidgets.QLabel("Rules")
+        rules_label.setObjectName("cardTitle")
+        rules_hint = QtWidgets.QLabel("Patterns are regular expressions. Upper and lower case don't matter.")
+        rules_hint.setObjectName("mutedText")
         layout.addWidget(rules_label)
+        layout.addWidget(rules_hint)
 
         self.rules_table = QtWidgets.QTableWidget()
         self.rules_table.setColumnCount(2)
-        self.rules_table.setHorizontalHeaderLabels(["Clip label", "Match pattern"])
+        self.rules_table.setHorizontalHeaderLabels(["Name of the clip", "Line to look for"])
         header = self.rules_table.horizontalHeader()
         header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Stretch)
@@ -72,7 +73,7 @@ class WatcherDialog(QtWidgets.QDialog):
 
         actions = QtWidgets.QHBoxLayout()
         add_rule = QtWidgets.QPushButton("Add rule")
-        remove_rule = QtWidgets.QPushButton("Remove selected")
+        remove_rule = QtWidgets.QPushButton("Remove rule")
         remove_rule.setProperty("danger", "true")
         add_rule.clicked.connect(self._add_rule)
         remove_rule.clicked.connect(self._remove_rule)
@@ -118,7 +119,7 @@ class WatcherDialog(QtWidgets.QDialog):
         game = self.game_input.text().strip()
         path = self.path_input.text().strip()
         if not name or not game or not path:
-            self._warn("Incomplete watcher", "Enter a watcher name, game name, and log file path.")
+            self._warn("Something is missing", "Fill in the name, the game and the log file.")
             return
 
         previous = self._watcher.get("rules", [])
@@ -129,12 +130,12 @@ class WatcherDialog(QtWidgets.QDialog):
             label = label_item.text().strip() if label_item else ""
             pattern = pattern_item.text().strip() if pattern_item else ""
             if not label or not pattern:
-                self._warn("Incomplete event rule", f"Complete the label and pattern in rule {row + 1}.")
+                self._warn("Something is missing", f"Fill in both columns of rule {row + 1}.")
                 return
             try:
                 re.compile(pattern, re.IGNORECASE)
             except re.error as exc:
-                self._warn("Invalid regular expression", f"Rule {row + 1}: {exc}")
+                self._warn("That pattern doesn't work", f"Rule {row + 1}: {exc}")
                 return
             old_rule = previous[row] if row < len(previous) and isinstance(previous[row], dict) else {}
             rules.append({**old_rule, "label": label, "pattern": pattern})
