@@ -41,8 +41,10 @@ os.environ.setdefault("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", decoders())
 os.environ.setdefault("QT_FFMPEG_ENCODING_HW_DEVICE_TYPES", ",")
 
 try:  # Optional: without Qt Multimedia the still pictures stay still and clips open in another player.
+    from PyQt6 import QtCore
     from PyQt6.QtMultimedia import QAudioOutput as _QAudioOutput
-    from PyQt6.QtMultimedia import QMediaMetaData, QMediaPlayer, QVideoSink
+    from PyQt6.QtMultimedia import QMediaMetaData, QVideoSink
+    from PyQt6.QtMultimedia import QMediaPlayer as _QMediaPlayer
     from PyQt6.QtMultimediaWidgets import QVideoWidget
 
     def _ignore(*_args: object) -> None:
@@ -60,6 +62,31 @@ try:  # Optional: without Qt Multimedia the still pictures stay still and clips 
             super().__init__(parent)
             self.volumeChanged.connect(_ignore)
             self.volumeChanged.disconnect(_ignore)
+
+    class QMediaPlayer(_QMediaPlayer):  # type: ignore[misc,valid-type]
+        """A player that can't freeze the app. Always use this one, never Qt's own class.
+
+        These calls wait for Qt's own threads, and such a thread may be waiting for the interpreter lock at that moment.
+        PyQt lets go of the lock in setSource(), but not in these. invokeMethod() always does.
+        """
+
+        def _unlocked(self, slot: str, *values: Any) -> None:
+            QtCore.QMetaObject.invokeMethod(self, slot, QtCore.Qt.ConnectionType.DirectConnection, *values)
+
+        def play(self) -> None:
+            self._unlocked("play")
+
+        def pause(self) -> None:
+            self._unlocked("pause")
+
+        def stop(self) -> None:
+            self._unlocked("stop")
+
+        def setPosition(self, position: int) -> None:  # noqa: N802
+            self._unlocked("setPosition", QtCore.Q_ARG("qint64", position))
+
+        def setPlaybackRate(self, rate: float) -> None:  # noqa: N802
+            self._unlocked("setPlaybackRate", QtCore.Q_ARG("qreal", rate))
 
     HAS_MULTIMEDIA = True
 except ImportError:  # pragma: no cover - depends on the installed Qt modules
