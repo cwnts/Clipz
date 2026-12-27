@@ -29,7 +29,7 @@ from ..recorder import (
     trigger_save_clip,
 )
 from ..sysinfo import IS_MACOS
-from ..tools import enforce_storage_quota, extract_frame, generate_thumbnail, probe_media
+from ..tools import enforce_storage_quota, extract_frame, generate_thumbnail, probe_media, remove_file
 from . import motion
 from .art import ArtStore
 from .diagnostics_page import DiagnosticsPage
@@ -970,19 +970,21 @@ class ClipzWindow(QtWidgets.QMainWindow):
         self.library_page.release(clip_id)
         if is_open:
             self.editor_page.release_file()
-        removed = self.db.delete_clip(clip_id)
-        if removed:
-            for key in ("filepath", "thumbnail_path"):
-                if removed.get(key):
-                    try:
-                        Path(removed[key]).unlink(missing_ok=True)
-                    except OSError as exc:
-                        self._notify(f"Removed from the library, but {Path(removed[key]).name} is still on disk: {exc}", "error", 7000)
+        removed = self.db.delete_clip(clip_id) or {}
+        problem = ""
+        for file in (Path(removed[key]) for key in ("thumbnail_path", "filepath") if removed.get(key)):
+            try:
+                remove_file(file)
+            except OSError as exc:
+                problem = f"Removed from the library, but {file.name} is still on disk: {exc}"
         if is_open:
             self._clip_gone()
         self._fingerprint = self.db.fingerprint()
         self._reload_library()
-        self._notify("Clip deleted")
+        if problem:
+            self._notify(problem, "error", 7000)
+        else:
+            self._notify("Clip deleted")
 
     # ------------------------------------------------------------------ clip tools
 

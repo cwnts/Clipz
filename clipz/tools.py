@@ -636,6 +636,19 @@ def generate_timeline_strip(
     return None
 
 
+def remove_file(path: Path, patience: float = 3.0) -> None:
+    """Delete a file. Windows refuses while a helper is still reading it, so give that one a moment to finish."""
+    until = time.monotonic() + patience
+    while True:
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() >= until:
+                raise
+            time.sleep(0.05)
+
+
 def enforce_storage_quota(db: ClipDatabase, max_storage_gb: float, *, dry_run: bool = False) -> list[dict[str, Any]]:
     """Prune oldest non-favorited clips until total clip storage is under max_storage_gb."""
     if max_storage_gb <= 0:

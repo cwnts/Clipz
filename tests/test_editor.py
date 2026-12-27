@@ -48,6 +48,21 @@ def wait_for(found: Callable[[], Any], seconds: float = 20.0) -> bool:
     return bool(found())
 
 
+class RemoveFileTest(unittest.TestCase):
+    def test_windows_gets_a_moment_when_a_helper_still_reads_the_file(self) -> None:
+        from clipz import tools
+
+        busy = PermissionError(13, "in use")
+        with mock.patch.object(tools.os, "name", "nt"), mock.patch.object(tools.time, "sleep"):
+            file = mock.Mock()
+            file.unlink.side_effect = [busy, busy, None]
+            tools.remove_file(file)
+            self.assertEqual(file.unlink.call_count, 3)
+            file.unlink.side_effect = busy
+            with self.assertRaises(PermissionError):
+                tools.remove_file(file, patience=0)
+
+
 class DeskTest(unittest.TestCase):
     def setUp(self) -> None:
         self.app = application()
@@ -407,8 +422,10 @@ class EditorInTheAppTest(unittest.TestCase):
         self.assertEqual(QtGui.QImage(page.export_panel._result).size(), QtCore.QSize(360, 360))
 
     def test_a_missing_file_is_explained(self) -> None:
+        from clipz.tools import remove_file
+
         self.page.release_file()
-        self.files[0].unlink()
+        remove_file(self.files[0], patience=20)  # on Windows, whoever makes the preview pictures may still be reading it
         self.window._open_in_editor(self.db.list_clips(limit=2)[1], autoplay=True)
         self.assertIs(self.page.screen.currentWidget(), self.page.notice)
         self.assertIn("no longer on the disk", self.page.notice.text())
