@@ -167,6 +167,12 @@ jobs:
           app="$RUNNER_TEMP/Applications/Clipz.app"
           codesign --verify --deep --strict "$app" && codesign -dv "$app" 2>&1 | grep -i "identifier\|signature"
           plutil -p "$app/Contents/Info.plist"
+          if [ ${{ matrix.kind }} = intel ]; then
+            # The virtual sound device of these machines counts as a microphone too. macOS therefore asks before the app
+            # may play anything, and holds the sound back until somebody answers. Nobody can here, so allow it up front.
+            sudo sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags) VALUES ('kTCCServiceMicrophone', 'io.github.cwnts.clipz', 0, 2, 4, 1, 'UNUSED', 0)"
+            sudo killall tccd || true
+          fi
           .venv/bin/python packaging/smoke_test.py --app "$app/Contents/MacOS/Clipz" --cli "$app/Contents/MacOS/clipz-cli" --tools "$app/Contents/MacOS/bin" --screen --print-pictures
       - name: Upload
         if: env.TAG != ''
