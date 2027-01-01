@@ -223,20 +223,28 @@ class _Finds:
 def _ways(cfg: dict[str, Any]) -> list[tuple[list[str], list[str], list[str]]]:
     """(program that captures, if ffmpeg can't; input for ffmpeg; its first filters) of what may work here, best first."""
     rec = cfg.get("recorder", {})
+    width, height = ffbuffer.capture_size(rec)
+    if not width or not height or width > 1280 or height > 720:
+        width, height = 1280, 720
+    size = f"{width}x{height}"
     piped = ["-fflags", "nobuffer", "-flags", "low_delay", "-threads", "1", "-analyzeduration", "0", "-probesize", "32768"]
     if sysinfo.IS_LINUX and shutil.which("gpu-screen-recorder") and rec.get("backend", "auto") in ("auto", "gsr"):
         command = ["gpu-screen-recorder", "-w", str(rec.get("capture_target", "screen")), "-f", str(_RATE), "-c", "flv"]
-        size = str(rec.get("resolution") or "0x0")
-        command += ["-cursor", "no", *(["-s", size] if size != "0x0" else [])]
+        command += ["-cursor", "no", "-s", size]
         return [(command, [*piped, "-f", "flv", "-i", "pipe:0"], [])]
-    calm = {**cfg, "recorder": {**rec, "fps": _RATE, "capture_cursor": False, "audio_tracks": [], "quality": "4000"}}
+    calm = {**cfg, "recorder": {
+        **rec, "resolution": size, "fps": _RATE, "capture_cursor": False, "audio_tracks": [], "quality": "4000",
+    }}
     ways: list[tuple[list[str], list[str], list[str]]] = []
     for method in ffbuffer.capture_methods(cfg):
         if method == "screencapturekit":
             ways.append((ffbuffer.build_helper_command(calm), [*piped, "-f", "matroska", "-i", "pipe:0"], []))
         else:
             source, filters = ffbuffer._video_input(method, calm)
-            ways.append(([], source, [*filters, f"fps={_RATE}"]))
+            if method != "avfoundation":  # AVFoundation already scales to the configured box.
+                fit = f"scale=w='min(iw,{width})':h='min(ih,{height})':force_original_aspect_ratio=decrease"
+                filters = [*filters, f"fps={_RATE}", fit]
+            ways.append(([], source, filters))
     return ways
 
 

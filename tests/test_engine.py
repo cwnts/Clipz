@@ -950,7 +950,22 @@ class FromStartToEnd(EngineTest):
         cfg["autoclip"].update(gsi_enabled=True, gsi_port=port, seconds_before=3)
         save_config(cfg)
         shutil.copy(shutil.which("bash"), self.root / "cs2")  # not sleep: in Ubuntu it no longer works under another name
-        process = daemon.spawn_daemon()
+        # A real CS2 session on the host would keep the round open after our process exits.
+        # Give the daemon a private view of /proc, backed by the real child's live proc files.
+        proc = self.root / "proc"
+        proc.mkdir()
+        launcher = self.root / "clipz-test-daemon.py"
+        launcher.write_text(
+            "from pathlib import Path\n"
+            "from functools import partial\n"
+            "from clipz import cli, detector\n"
+            "detector.GameWatcher = partial(detector.GameWatcher, proc_root=Path(__file__).parent / 'proc')\n"
+            "detector._front_window = lambda: None\n"
+            "raise SystemExit(cli.main())\n",
+            encoding="utf-8",
+        )
+        with mock.patch.object(daemon, "daemon_command", return_value=[sys.executable, str(launcher), "daemon", "--no-ui"]):
+            process = daemon.spawn_daemon()
         game = None
         try:
             def status() -> dict:
@@ -958,6 +973,8 @@ class FromStartToEnd(EngineTest):
 
             self.assertTrue(wait_until(lambda: status().get("recorder", {}).get("state") == "recording", 40))
             game = subprocess.Popen([self.root / "cs2", "-c", "read -r _"], stdin=subprocess.PIPE)
+            self.addCleanup(game.stdin.close)
+            (proc / str(game.pid)).symlink_to(Path("/proc") / str(game.pid))
             self.assertTrue(wait_until(lambda: (status().get("game") or {}).get("name") == "Counter-Strike 2", 10))
             self.assertEqual(status()["recorder"]["game"], "Counter-Strike 2")
             for kills in range(4):

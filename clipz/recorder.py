@@ -60,8 +60,15 @@ def build_gsr_command(
     fps = int(rec.get("fps", 60))
     container = str(rec.get("container", "mp4"))
     codec = str(rec.get("codec", "h264"))
-    bitrate_mode = str(rec.get("bitrate_mode", "cbr"))
+    eco = rec.get("gpu_eco_mode") == "eco"
+    if codec == "auto":
+        codec = "hevc" if eco else "h264"
+    bitrate_mode = str(rec.get("bitrate_mode", "auto" if eco else "cbr"))
+    if bitrate_mode == "auto":
+        bitrate_mode = "qp"
     quality = str(rec.get("quality", "20000"))
+    if bitrate_mode in ("qp", "vbr") and quality not in ("medium", "high", "very_high", "ultra"):
+        quality = "medium" if eco else "high"
     replay_sec = max(2, int(rec.get("replay_seconds", 60)), hold)
     replay_storage = str(rec.get("replay_storage", "ram"))
     restart_on_save = "yes" if rec.get("restart_replay_on_save", False) else "no"
@@ -104,7 +111,7 @@ def build_gsr_command(
     if target == "portal" and rec.get("restore_portal_session", True):
         cmd.extend(["-restore-portal-session", "yes"])
 
-    if rec.get("low_power_amd", False):
+    if eco or rec.get("low_power_amd", False):
         cmd.extend(["-low-power", "yes"])
 
     # Separate audio tracks (repeatable -a flag per gpu-screen-recorder(1))

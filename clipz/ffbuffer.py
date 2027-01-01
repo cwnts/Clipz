@@ -112,37 +112,50 @@ def _bitrate_kbps(quality: str) -> int:
     return {"medium": 8000, "high": 14000, "very_high": 20000, "ultra": 32000}.get(quality, 20000)
 
 
-def choose_video_encoder(prefer: str = "auto") -> str:
-    """The best H.264 encoder that really works here: the graphics card's or the Mac's own, else software x264."""
+def choose_video_encoder(prefer: str = "auto", codec: str = "h264") -> str:
+    """Probe the requested hardware codec once, falling back through H.264 to software."""
     if prefer != "auto":
         return prefer
-    if "h264" in _encoder_cache:
-        return _encoder_cache["h264"]
-    chosen = "libx264"
-    for name in ("h264_videotoolbox",) if sysinfo.IS_MACOS else ("h264_nvenc", "h264_amf", "h264_qsv"):
+    codec = "hevc" if codec.lower() in ("hevc", "h265") else "h264"
+    if codec in _encoder_cache:
+        return _encoder_cache[codec]
+    for backend in ("videotoolbox",) if sysinfo.IS_MACOS else ("nvenc", "amf", "qsv"):
+        name = f"{codec}_{backend}"
         probe = _run_quiet(
             ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=size=256x256:rate=30:duration=0.3",
              "-c:v", name, "-f", "null", "-"],
             timeout=20.0,
         )
         if probe is not None and probe.returncode == 0:
-            chosen = name
-            break
-    _encoder_cache["h264"] = chosen
-    return chosen
+            _encoder_cache[codec] = name
+            return name
+    fallback = choose_video_encoder() if codec == "hevc" else "libx264"
+    _encoder_cache[codec] = fallback
+    return fallback
 
 
-def _encoder_args(encoder: str, kbps: int, fps: int) -> list[str]:
-    common = ["-b:v", f"{kbps}k", "-maxrate", f"{kbps}k", "-bufsize", f"{kbps * 2}k", "-g", str(fps * SEGMENT_SECONDS)]
-    if encoder == "h264_nvenc":
-        return ["-c:v", encoder, "-preset", "p4", "-tune", "ll", "-rc", "cbr", *common]
-    if encoder == "h264_amf":
-        return ["-c:v", encoder, "-usage", "lowlatency", "-rc", "cbr", *common]
-    if encoder == "h264_qsv":
-        return ["-c:v", encoder, "-preset", "veryfast", *common]
-    if encoder == "h264_videotoolbox":
-        return ["-c:v", encoder, "-realtime", "1", "-profile:v", "high", *common]
-    return ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", *common]
+def _encoder_args(
+    encoder: str, kbps: int, fps: int, *, bitrate_mode: str = "cbr", eco_mode: str = "auto"
+) -> list[str]:
+    variable = eco_mode == "eco" or bitrate_mode in ("auto", "vbr", "qp")
+    limits = ["-maxrate", f"{kbps}k", "-bufsize", f"{kbps * 2}k", "-g", str(fps * SEGMENT_SECONDS)]
+    # AMF, QSV and VideoToolbox need a target below the peak for variable bitrate.
+    rate = ["-b:v", f"{kbps // 2 if variable else kbps}k", *limits]
+    video = ["-c:v", encoder]
+    if encoder.endswith("_nvenc"):
+        if variable:
+            return [*video, "-preset", "p2", "-tune", "ull", "-rc", "vbr", "-cq", "25", "-b:v", "0", *limits]
+        return [*video, "-preset", "p4", "-tune", "ll", "-rc", "cbr", *rate]
+    if encoder.endswith("_amf"):
+        mode = ["-quality", "speed", "-rc", "vbr_peak"] if variable else ["-rc", "cbr"]
+        return [*video, "-usage", "lowlatency", *mode, *rate]
+    if encoder.endswith("_qsv"):
+        return [*video, "-preset", "veryfast", *rate]
+    if encoder.endswith("_videotoolbox"):
+        profile = "main" if encoder.startswith("hevc") else "high"
+        return [*video, "-realtime", "1", "-profile:v", profile, *rate]
+    software = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency"]
+    return [*software, "-crf", "25", *limits] if variable else [*software, *rate]
 
 
 def capture_methods(cfg: dict[str, Any]) -> list[str]:
@@ -185,10 +198,15 @@ def _video_input(method: str, cfg: dict[str, Any]) -> tuple[list[str], list[str]
     return ["-f", "x11grab", "-framerate", str(fps), "-draw_mouse", str(cursor), "-i", display], []
 
 
+def capture_size(rec: dict[str, Any]) -> tuple[int, int]:
+    """Configured width and height, or zeroes for native resolution."""
+    match = re.fullmatch(r"\s*(\d+)\s*[xX]\s*(\d+)\s*", str(rec.get("resolution", "")))
+    return (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+
+
 def _mac_max_size(rec: dict[str, Any]) -> tuple[int, int]:
     """The box the picture has to fit. Hardware H.264 stops at 4096 x 2304, which only 5K and 6K displays exceed."""
-    match = re.fullmatch(r"\s*(\d+)\s*[xX]\s*(\d+)\s*", str(rec.get("resolution", "")))
-    width, height = (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+    width, height = capture_size(rec)
     return min(width or 4096, 4096), min(height or 2304, 2304)
 
 
@@ -265,12 +283,19 @@ def build_ffmpeg_buffer_command(
             filters = [*filters, "scale=" + resolution.replace("x", ":", 1)]
         filters = [*filters, "format=yuv420p"]
         audio_args, audio_count = _audio_inputs(cfg, method)
-        encoder = encoder or choose_video_encoder(str(rec.get("ffmpeg_encoder", "auto")))
+        eco_mode = str(rec.get("gpu_eco_mode", "auto"))
+        codec = str(rec.get("codec", "h264"))
+        if codec == "auto":
+            codec = "hevc" if eco_mode == "eco" else "h264"
+        encoder = encoder or choose_video_encoder(str(rec.get("ffmpeg_encoder", "auto")), codec)
         cmd += [*video_args, *audio_args, "-map", "0:v:0"]
         for index in range(audio_count):
             cmd += ["-map", f"{index + 1}:a:0"]
         cmd += ["-vf", ",".join(filters)]
-        cmd += _encoder_args(encoder, _bitrate_kbps(str(rec.get("quality", "20000"))), fps)
+        cmd += _encoder_args(
+            encoder, _bitrate_kbps(str(rec.get("quality", "20000"))), fps,
+            bitrate_mode=str(rec.get("bitrate_mode", "cbr")), eco_mode=eco_mode,
+        )
         cmd += ["-force_key_frames", f"expr:gte(t,n_forced*{SEGMENT_SECONDS})"]
         if audio_count:
             cmd += audio_codec

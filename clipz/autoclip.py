@@ -9,16 +9,18 @@ from __future__ import annotations
 import math
 import re
 import shutil
+import statistics
 import struct
 import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
-from . import macos, sysinfo
+from . import ffbuffer, macos, sysinfo
 from .config import DEFAULT_CONFIG, expand_path
 from .games import canonical_game
 from .games_live import profile_of, settings_for
@@ -36,6 +38,7 @@ from .gamestate import (
 from .moments import ClipRequest, Collector, buffer_seconds, remember
 
 __all__ = [
+    "AdaptiveLoudnessTracker",
     "AutoClipEngine",
     "CS2GSIAnalyzer",
     "CooldownGate",
@@ -100,6 +103,28 @@ def calculate_pcm16_rms_db(pcm_bytes: bytes) -> float:
         return -120.0
     rms = math.sqrt(mean_sq) / 32768.0
     return round(20.0 * math.log10(max(rms, 1e-6)), 2)
+
+
+class AdaptiveLoudnessTracker:
+    """Detect a rise over the last five seconds of 100 ms microphone levels."""
+
+    def __init__(self, threshold_db: float = -6.0, *, hold_chunks: int = 1) -> None:
+        self.threshold_db = threshold_db
+        self._hold_chunks = hold_chunks
+        self.hot_chunks = 0
+        self._levels: deque[float] = deque(maxlen=50)
+
+    def update(self, db: float) -> bool:
+        """A quiet mic can peak below the configured ceiling. A steady loud room still needs a crest."""
+        ready = len(self._levels) >= 5
+        floor = statistics.median(self._levels) if ready else db
+        target = min(self.threshold_db, max(-45.0, floor + 12.0))
+        above = ready and db >= max(target, floor + 6.0)
+        self.hot_chunks = self.hot_chunks + 1 if above else 0
+        # A long configured minimum duration must not raise its own floor before it can fire.
+        if not above or self.hot_chunks >= self._hold_chunks:
+            self._levels.append(db)
+        return above
 
 
 def _comes_with_clipz(watcher: dict[str, Any]) -> bool:
@@ -282,25 +307,35 @@ class AutoClipEngine:
             self._hear(game.name if game else "", [Play("loud", time.time(), label)])
 
     def _watch_audio_spikes(self, stop: threading.Event) -> None:
-        threshold_db = float(self.ac.get("audio_spike_threshold_db", -6.0))
-        duration_ms = max(50, int(self.ac.get("audio_spike_duration_ms", 250)))
         cmd = self._microphone_command(stop)
         if not cmd:
             return
+        if self._read_microphone(cmd, stop) or stop.is_set() or "-f" not in cmd:
+            return
+        # Some bundled builds or hosts have ALSA but no PulseAudio.
+        backend = cmd.index("-f") + 1
+        if cmd[backend] == "pulse":
+            self._read_microphone([*cmd[:backend], "alsa", *cmd[backend + 1:]], stop)
 
+    def _read_microphone(self, cmd: list[str], stop: threading.Event) -> bool:
+        """Return whether the microphone ever delivered samples."""
+        duration_ms = max(50, int(self.ac.get("audio_spike_duration_ms", 250)))
         # 100ms chunks at 16kHz 16-bit mono = 3200 bytes
         chunk_bytes = 3200
         needed_chunks = max(1, math.ceil(duration_ms / 100))
-        hot_chunks = 0
+        tracker = AdaptiveLoudnessTracker(float(self.ac.get("audio_spike_threshold_db", -6.0)), hold_chunks=needed_chunks)
+        heard = False
 
         # The helper on macOS ends when its input closes, so it can never be left behind.
         feed = subprocess.PIPE if sysinfo.IS_MACOS else subprocess.DEVNULL
         try:
-            proc = subprocess.Popen(cmd, stdin=feed, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            proc = subprocess.Popen(
+                cmd, stdin=feed, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **sysinfo.no_window_kwargs()
+            )
         except OSError as exc:
             self._audio_state["error"] = f"{Path(cmd[0]).name} did not start: {exc}"
-            return
-        self._audio_state["running"] = True
+            return False
+        self._audio_state.update(running=True, error="")
         try:
             assert proc.stdout is not None
             while not stop.is_set():
@@ -308,13 +343,10 @@ class AutoClipEngine:
                 if not buf:
                     self._audio_state["error"] = "The microphone stopped unexpectedly"
                     break
-                if calculate_pcm16_rms_db(buf) < threshold_db:
-                    hot_chunks = 0
-                    continue
-                hot_chunks += 1
-                if hot_chunks >= needed_chunks:
+                heard = True
+                tracker.update(calculate_pcm16_rms_db(buf))
+                if tracker.hot_chunks == needed_chunks:
                     self._hear_a_loud_moment()
-                    hot_chunks = 0
         finally:
             self._audio_state["running"] = False
             proc.terminate()
@@ -322,6 +354,12 @@ class AutoClipEngine:
                 proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                proc.wait()
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stdin:
+                proc.stdin.close()
+        return heard
 
     def _microphone_command(self, stop: threading.Event) -> list[str]:
         """What prints the sound of the microphone. Without it, the state says why."""
@@ -332,17 +370,35 @@ class AutoClipEngine:
             if helper:
                 command = [helper, "listen", "--rate", "16000", "--microphone", "default" if usual else source]
                 return command if self._microphone_allowed(stop) else []
-        elif shutil.which("pw-record"):
+        elif not sysinfo.IS_WINDOWS and shutil.which("pw-record"):
             target = [] if usual else ["--target", source]
             return ["pw-record", "--format=s16", "--rate=16000", "--channels=1", *target, "-"]
-        elif shutil.which("parec"):
+        elif not sysinfo.IS_WINDOWS and shutil.which("parec"):
             device = "@DEFAULT_SOURCE@" if usual else source
             return ["parec", "--format=s16le", "--rate=16000", "--channels=1", f"--device={device}"]
-        if sysinfo.IS_LINUX:
-            self._audio_state["error"] = "Install pipewire (pw-record) or pulseaudio-utils (parec)"
+        ffmpeg = ffbuffer.ffmpeg_path()
+        if not ffmpeg:
+            self._audio_state["error"] = "No microphone recorder found. " + sysinfo.ffmpeg_install_hint()
+            return []
+        device = "default" if usual else source
+        if sysinfo.IS_WINDOWS:
+            if usual:
+                device = str(self.cfg.get("recorder", {}).get("windows_mic_device") or "")
+                if not device:
+                    inputs = [d for d in ffbuffer.list_dshow_audio_devices() if not ffbuffer.pick_system_audio_device([d])]
+                    device = next((d for d in inputs if "mic" in d.lower()), inputs[0] if inputs else "")
+            if not device:
+                self._audio_state["error"] = "No DirectShow microphone found"
+                return []
+            backend, device = "dshow", f"audio={device}"
+        elif sysinfo.IS_MACOS:
+            if not self._microphone_allowed(stop):
+                return []
+            backend, device = "avfoundation", f":{device}"
         else:
-            self._audio_state["error"] = "Clips on loud moments are not available on this system yet"
-        return []
+            backend = "pulse"
+        return [ffmpeg, "-nostdin", "-loglevel", "error", "-f", backend, "-i", device,
+                "-ac", "1", "-ar", "16000", "-f", "s16le", "-"]
 
     def _microphone_allowed(self, stop: threading.Event) -> bool:
         """Wait until macOS lets Clipz use the microphone. False when nobody wants to know any more."""
