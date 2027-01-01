@@ -383,6 +383,10 @@ class AutoClipEngine:
         device = "default" if usual else source
         if sysinfo.IS_WINDOWS:
             if usual:
+                from . import win_audio
+
+                if win_audio.helper_path():
+                    return win_audio.build_mic_command(rate=16000, channels=1)
                 device = str(self.cfg.get("recorder", {}).get("windows_mic_device") or "")
                 if not device:
                     inputs = [d for d in ffbuffer.list_dshow_audio_devices() if not ffbuffer.pick_system_audio_device([d])]

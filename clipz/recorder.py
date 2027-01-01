@@ -321,13 +321,7 @@ def take_screenshot(cfg: dict[str, Any]) -> Path:
     target = str(recorder.get("capture_target", "screen"))
     if sysinfo.IS_MACOS:
         macos.screenshot(tmp_shot, display=macos.display_number(target), cursor=bool(recorder.get("capture_cursor", True)))
-    elif sysinfo.IS_WINDOWS or not (shutil.which("gpu-screen-recorder") or shutil.which("grim")):
-        from .ffbuffer import ffmpeg_path, take_ffmpeg_screenshot
-
-        if not ffmpeg_path():
-            raise RuntimeError(f"Screenshots need ffmpeg. {sysinfo.ffmpeg_install_hint()}")
-        take_ffmpeg_screenshot(tmp_shot)
-    elif shutil.which("gpu-screen-recorder"):
+    elif sysinfo.IS_LINUX and shutil.which("gpu-screen-recorder"):
         res = subprocess.run(
             ["gpu-screen-recorder", "-w", target, "-o", str(tmp_shot)],
             capture_output=True,
@@ -337,10 +331,21 @@ def take_screenshot(cfg: dict[str, Any]) -> Path:
         )
         if res.returncode != 0 or not tmp_shot.is_file():
             raise RuntimeError(f"Screenshot failed: {res.stderr.strip()}")
-    elif shutil.which("grim"):
+    elif sysinfo.IS_LINUX and shutil.which("grim"):
         res = subprocess.run(["grim", str(tmp_shot)], capture_output=True, text=True, timeout=10.0, check=False)
         if res.returncode != 0 or not tmp_shot.is_file():
             raise RuntimeError(f"grim screenshot failed: {res.stderr.strip()}")
+    elif sysinfo.IS_LINUX and os.environ.get("WAYLAND_DISPLAY"):
+        from .dbus_wire import portal_screenshot
+
+        if not portal_screenshot(tmp_shot):
+            raise RuntimeError("Wayland screenshot failed via desktop portal.")
+    else:
+        from .ffbuffer import ffmpeg_path, take_ffmpeg_screenshot
+
+        if not ffmpeg_path():
+            raise RuntimeError(f"Screenshots need ffmpeg. {sysinfo.ffmpeg_install_hint()}")
+        take_ffmpeg_screenshot(tmp_shot)
     dest = move_and_name_clip(tmp_shot, cfg, game_name=ctx.game_name, trigger="Screenshot")
     notify("Screenshot saved", ctx.game_name, enabled=bool(cfg.get("general", {}).get("notify", True)))
     return dest
@@ -582,7 +587,11 @@ def recorder_unavailable_reason(cfg: dict[str, Any] | None = None) -> str | None
         return None
     own_input = str((cfg or {}).get("recorder", {}).get("ffmpeg_input", "")).strip()
     if sysinfo.IS_LINUX and os.environ.get("WAYLAND_DISPLAY") and not own_input:
-        return "On Wayland, Clipz needs gpu-screen-recorder to record the screen. Install it, then turn the replay buffer on again."
+        from . import qt_capture
+
+        if qt_capture.can_capture_wayland() and shutil.which("ffmpeg"):
+            return None
+        return "On Wayland, Clipz needs gpu-screen-recorder or bundled ffmpeg to record the screen."
     if shutil.which("ffmpeg"):
         return None
     if sysinfo.IS_LINUX:

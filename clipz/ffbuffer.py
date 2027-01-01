@@ -170,6 +170,11 @@ def capture_methods(cfg: dict[str, Any]) -> list[str]:
     if sysinfo.IS_MACOS:
         use_helper = str(rec.get("capture_method", "auto")) != "avfoundation" and macos.helper_path()
         return ["screencapturekit", "avfoundation"] if use_helper else ["avfoundation"]
+    if sysinfo.IS_LINUX and os.environ.get("WAYLAND_DISPLAY"):
+        from . import qt_capture
+
+        if qt_capture.can_capture_wayland():
+            return ["qt_wayland", "x11grab"] if os.environ.get("DISPLAY") else ["qt_wayland"]
     return ["x11grab"]
 
 
@@ -182,6 +187,10 @@ def _video_input(method: str, cfg: dict[str, Any]) -> tuple[list[str], list[str]
         words = shlex.split(str(rec.get("ffmpeg_input")), posix=not sysinfo.IS_WINDOWS)
         # The Windows rules keep backslashes, but also the quotes around a path with spaces.
         return [word[1:-1] if len(word) > 1 and word[0] == word[-1] and word[0] in "\"'" else word for word in words], []
+    if method == "qt_wayland":
+        from . import qt_capture
+
+        return qt_capture.ffmpeg_input_args(cfg), []
     if method == "ddagrab":
         return ["-f", "lavfi", "-i", f"ddagrab=output_idx=0:framerate={fps}:draw_mouse={cursor}"], ["hwdownload", "format=bgra"]
     if method == "gdigrab":
@@ -232,14 +241,39 @@ def _audio_devices(cfg: dict[str, Any], method: str) -> list[str]:
     return devices
 
 
+def _needs_windows_wasapi_loopback(cfg: dict[str, Any], method: str) -> bool:
+    """True when Windows wants system audio, has no DirectShow loopback device, and has our built-in WASAPI helper."""
+    if not sysinfo.IS_WINDOWS or method in ("custom", "screencapturekit", "qt_wayland"):
+        return False
+    rec = cfg.get("recorder", {})
+    tracks = [str(t) for t in rec.get("audio_tracks", [])]
+    if "default_output" not in tracks:
+        return False
+    system = str(rec.get("windows_system_audio", "auto"))
+    if system != "auto":
+        return False
+    if pick_system_audio_device(list_dshow_audio_devices()):
+        return False
+    from . import win_audio
+
+    return bool(win_audio.helper_path())
+
+
 def _audio_inputs(cfg: dict[str, Any], method: str) -> tuple[list[str], int]:
     """(ffmpeg input args for audio, number of audio inputs) on Windows and macOS."""
-    devices = _audio_devices(cfg, method)
     args: list[str] = []
+    count = 0
+    if _needs_windows_wasapi_loopback(cfg, method):
+        from . import win_audio
+
+        args += win_audio.loopback_input_args()
+        count += 1
+    devices = _audio_devices(cfg, method)
     for device in devices:
         source = ["-f", "dshow", "-i", f"audio={device}"] if sysinfo.IS_WINDOWS else ["-f", "avfoundation", "-i", f":{device}"]
         args += ["-thread_queue_size", "1024", *source]
-    return args, len(devices)
+        count += 1
+    return args, count
 
 
 def build_helper_command(cfg: dict[str, Any]) -> list[str]:
@@ -318,7 +352,17 @@ def build_ffmpeg_buffer_command(
 def build_capture_commands(cfg: dict[str, Any], buffer_dir: Path, method: str, *, ring_seconds: int = 0) -> list[list[str]]:
     """The programs that make up one capture, each feeding the next."""
     ffmpeg = build_ffmpeg_buffer_command(cfg, buffer_dir, method, ring_seconds=ring_seconds)
-    return [build_helper_command(cfg), ffmpeg] if method == "screencapturekit" else [ffmpeg]
+    if method == "screencapturekit":
+        return [build_helper_command(cfg), ffmpeg]
+    if method == "qt_wayland":
+        from . import qt_capture
+
+        return [qt_capture.build_capture_command(cfg), ffmpeg]
+    if _needs_windows_wasapi_loopback(cfg, method):
+        from . import win_audio
+
+        return [win_audio.build_loopback_command(), ffmpeg]
+    return [ffmpeg]
 
 
 # --------------------------------------------------------------------------------------------------

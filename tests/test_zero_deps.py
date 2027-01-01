@@ -414,6 +414,45 @@ class TestZeroDepHelpers(unittest.TestCase):
         info = sysinfo.gpu_summary(max_age_sec=0.0)
         self.assertIsInstance(info, dict)
 
+    def test_ffbuffer_uses_windows_wasapi_and_qt_wayland_when_external_tools_absent(self) -> None:
+        from clipz import ffbuffer, recorder
+
+        cfg = {
+            "recorder": {
+                "fps": 60,
+                "resolution": "1920x1080",
+                "audio_tracks": ["default_output"],
+                "windows_system_audio": "auto",
+            }
+        }
+        with (
+            mock.patch.object(sysinfo, "IS_WINDOWS", True),
+            mock.patch.object(sysinfo, "IS_LINUX", False),
+            mock.patch.object(sysinfo, "IS_MACOS", False),
+            mock.patch.object(ffbuffer, "list_dshow_audio_devices", return_value=["Realtek Microphone"]),
+            mock.patch("clipz.win_audio.helper_path", return_value="C:/Clipz/ffmpeg/clipz-win-audio.exe"),
+            mock.patch.object(ffbuffer, "choose_video_encoder", return_value="h264_nvenc"),
+        ):
+            cmds = ffbuffer.build_capture_commands(cfg, Path("ring"), "gdigrab")
+            self.assertEqual(len(cmds), 2, "WASAPI loopback helper must pipe into ffmpeg when Stereo Mix is absent")
+            self.assertEqual(cmds[0][:2], ["C:/Clipz/ffmpeg/clipz-win-audio.exe", "loopback"])
+            self.assertIn("pipe:0", cmds[1])
+
+        with (
+            mock.patch.object(sysinfo, "IS_LINUX", True),
+            mock.patch.object(sysinfo, "IS_WINDOWS", False),
+            mock.patch.object(sysinfo, "IS_MACOS", False),
+            mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ""}),
+            mock.patch("clipz.qt_capture.can_capture_wayland", return_value=True),
+            mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None),
+            mock.patch.object(ffbuffer, "choose_video_encoder", return_value="libx264"),
+        ):
+            self.assertIsNone(recorder.recorder_unavailable_reason(cfg))
+            self.assertEqual(ffbuffer.capture_methods(cfg), ["qt_wayland"])
+            cmds = ffbuffer.build_capture_commands(cfg, Path("ring"), "qt_wayland")
+            self.assertEqual(len(cmds), 2)
+            self.assertIn("pipe:0", cmds[1])
+
     @unittest.skipIf(sysinfo.IS_WINDOWS, "AF_UNIX DBus portal screenshot is POSIX-only")
     def test_notify_dbus_and_portal_screenshot_end_to_end(self) -> None:
         from clipz.dbus_wire import MSG_METHOD_RETURN, MSG_SIGNAL, ObjectPath, Variant, build_message, notify_dbus, portal_screenshot, read_message

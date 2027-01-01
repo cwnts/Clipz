@@ -59,6 +59,10 @@ def notify(title: str, body: str, *, enabled: bool = True) -> None:
     if sysinfo.IS_WINDOWS:
         _notify_windows(title, body)
         return
+    from .dbus_wire import notify_dbus
+
+    if notify_dbus(title, body):
+        return
     if not shutil.which("notify-send"):
         return
     try:
