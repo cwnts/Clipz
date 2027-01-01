@@ -28,7 +28,7 @@ _FILES = {
     "logo": ("logo.png",),
 }
 _ICON_RE = re.compile(r"^[0-9a-f]{40}\.jpg$")
-_TILES = ("#3b5b8c", "#6a4a8f", "#8a4a5f", "#3f7a6a", "#8a6a3a", "#4a6f8a", "#7a5a4a", "#55708a")
+_TILES = ("#3b5b8c", "#5f7a3f", "#8a4a5f", "#3f7a6a", "#8a6a3a", "#4a6f8a", "#7a5a4a", "#55708a")
 
 
 class GameArt(QtCore.QObject):

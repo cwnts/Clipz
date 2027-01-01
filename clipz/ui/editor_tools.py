@@ -369,6 +369,7 @@ class SessionPanel(Panel):
         for label, rows in ((self.title, self.now), (self.earlier, self.before)):
             label.setContentsMargins(RowDelegate.PAD, 0, 0, 0)
             rows.chosen.connect(self.chosen)
+            rows.delegate.trims = False  # the clip you click opens right here, next to its tools
             self._add(label, rows)
         self.column.insertSpacing(2, 12)
         self.column.addStretch()
@@ -404,9 +405,10 @@ def _plays(moments: list[Moment]) -> tuple[str, str]:
 
 
 class CutPanel(Panel):
+    action_wanted = QtCore.pyqtSignal()  # nobody knows yet where the action is in this clip
+
     def __init__(self, desk: Desk) -> None:
         super().__init__(desk)
-        self._moments: list[Moment] = []
         self.title = _title()
         self.split = KeyButton("split", "Split here", "S")
         self.split.setToolTip("Cut the clip in two at the white line")
@@ -416,9 +418,11 @@ class CutPanel(Panel):
         self.begin.setToolTip("Leave out everything before the white line")
         self.finish = KeyButton("until_here", "End here", "O")
         self.finish.setToolTip("Leave out everything after the white line")
+        self.smart = KeyButton("bolt", "Smart trim action")
+        self.smart.setToolTip("Keep only the action, also in clips you saved yourself")
         self.whole = _button("Bring everything back", link=True)
         self._add(self.title, _hint("Drag the white handles, or cut at the white line."))
-        self._add(self.split, self.remove, self._pair(self.begin, self.finish))
+        self._add(self.split, self.remove, self._pair(self.begin, self.finish), self.smart)
         self.column.addSpacing(8)
         self._add(_heading("Speed of this part"))
         self.speed = SegmentBar([_SPEED_WORDS[speed] for speed in SPEEDS])
@@ -439,11 +443,18 @@ class CutPanel(Panel):
         self.finish.clicked.connect(lambda: desk.change(lambda edit: edit.end_at(desk.at)))
         self.whole.clicked.connect(lambda: desk.change(lambda edit: edit.restore_all()))
         self.speed.changed.connect(lambda index: desk.change(lambda _edit: setattr(desk.part(), "speed", SPEEDS[index])))
+        self.smart.clicked.connect(lambda: self._keep_plays() if desk.moments else self.action_wanted.emit())
         self.only_plays.clicked.connect(self._keep_plays)
         self.slow_play.clicked.connect(self._slow_play)
 
+    def set_looking(self, looking: bool) -> None:
+        """Finding the action takes a few seconds."""
+        self.smart.setEnabled(not looking)
+        self.smart.setText("Looking for the action" if looking else "Smart trim action")
+        self.smart.setAccessibleName(self.smart.text())
+
     def set_moments(self, moments: list[Moment]) -> None:
-        self._moments = moments
+        self.desk.moments = moments
         for widget in (self.plays_space, self.plays_heading, self.only_plays, self.slow_play):
             widget.setVisible(bool(moments))
         if moments:
@@ -456,7 +467,7 @@ class CutPanel(Panel):
 
     def _wanted(self) -> list[Moment]:
         """The kills, or every play when there are no kills."""
-        return [moment for moment in self._moments if moment.count] or self._moments
+        return [moment for moment in self.desk.moments if moment.count] or self.desk.moments
 
     def _keep_plays(self) -> None:
         self.desk.change(lambda edit: edit.keep_only(moment.at for moment in self._wanted()))

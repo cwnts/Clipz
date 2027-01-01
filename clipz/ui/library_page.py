@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
@@ -26,6 +26,7 @@ from .cards import (
     Strip,
     crop_to_fill,
     edge,
+    is_new,
 )
 from .gameart import GameArt
 from .marks import BigKeys, Tally, paint_medal
@@ -67,7 +68,7 @@ class Feature(QtWidgets.QWidget):
         self._played: int | None = None
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        self.player = PreviewPlayer(self)
+        self.player = PreviewPlayer(self, max_size=(960, 540))
         self.player.frame.connect(self._on_frame)
         self.player.finished.connect(self._on_finished)
         self.player.position_changed.connect(self._on_position)
@@ -346,6 +347,7 @@ class LastSession(QtWidgets.QWidget):
     """The last time you played: its best clip on the stage, the others listed beside it."""
 
     see_all = QtCore.pyqtSignal(str)  # game
+    reel_requested = QtCore.pyqtSignal(list)  # the clips of this session
 
     _HEAD = 78
 
@@ -359,6 +361,12 @@ class LastSession(QtWidgets.QWidget):
         self.more.setObjectName("textLink")
         self.more.setCursor(Qt.CursorShape.PointingHandCursor)
         self.more.clicked.connect(lambda: self._session and self.see_all.emit(catalog.game_of(self._session.clips[0])))
+        self.reel = QtWidgets.QPushButton("Highlight reel", self)
+        self.reel.setObjectName("textLink")
+        self.reel.setIcon(icons.icon("film", PALETTE["text_secondary"], 16))
+        self.reel.setToolTip("Join the best moments of this session into one video")
+        self.reel.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.reel.clicked.connect(lambda: self._session and self.reel_requested.emit(list(self._session.clips)))
         self.feature = Feature(art, self)
         self.rows = RowDelegate(art, games, preview)
         self.list = ClipList(art, self.rows, self, scrolls=False)
@@ -383,6 +391,7 @@ class LastSession(QtWidgets.QWidget):
         self.tally.set_clips(clips)
         self.more.setText(f"See all {len(own)} clips")
         self.more.setVisible(len(own) > 1)
+        self.reel.setVisible(sum(1 for clip in clips if not catalog.edit_label(clip)) > 1)
         self.list.setAccessibleName("More from this session")
         self.before.setAccessibleName("Before that")
         self.feature.set_clip(best)
@@ -402,9 +411,12 @@ class LastSession(QtWidgets.QWidget):
         margin = edge(width)
         self.more.adjustSize()
         self.more.move(width - margin - self.more.width() + 7, 29)
+        self.reel.adjustSize()
+        self.reel.move((width - margin + 7 if self.more.isHidden() else self.more.x() - 4) - self.reel.width(), 29)
         self.tally.adjustSize()
         # The name of the game gives way to what stands beside it.
-        beside = 24 + (0 if self.more.isHidden() else self.more.width()) + (0 if self.tally.isHidden() else self.tally.width() + 18)
+        links = sum(link.width() + 4 for link in (self.more, self.reel) if not link.isHidden())
+        beside = 24 + links + (0 if self.tally.isHidden() else self.tally.width() + 18)
         words = self._session.title() if self._session is not None else ""
         self.title.ensurePolished()
         short = self.title.fontMetrics().elidedText(words, Qt.TextElideMode.ElideRight, max(120, width - 2 * margin - beside))
@@ -626,12 +638,31 @@ _NOTHING = {
 }
 
 
+#: Words in a search that ask for a kind of clip, and what such a clip is.
+TOKENS: dict[str, tuple[str, Callable[[Clip], bool]]] = {
+    "unwatched": ("Unwatched", is_new),
+    "gold": ("Gold", lambda clip: catalog.medal(clip) == "gold"),
+    "favorites": ("Favorites", lambda clip: bool(clip.get("favorite"))),
+}
+
+
+def search(library: catalog.Library, query: str, **narrowed: str) -> list[Clip]:
+    """`Library.browse` that understands the words in TOKENS too. What is called "gold" is still found by its name."""
+    words = query.lower().split()
+    found = library.browse(query=" ".join(word for word in words if word not in TOKENS), **narrowed)
+    for word in TOKENS.keys() & set(words):
+        named = {int(clip["id"]) for clip in library.browse(query=word)}
+        found = [clip for clip in found if TOKENS[word][1](clip) or int(clip["id"]) in named]
+    return found
+
+
 class PageHeader(QtWidgets.QWidget):
     """What a list is about, and the ways to narrow it down. A game brings its own cover and colours."""
 
     kind_chosen = QtCore.pyqtSignal(str)
     sort_chosen = QtCore.pyqtSignal(str)
     game_chosen = QtCore.pyqtSignal(str)
+    token_clicked = QtCore.pyqtSignal(str)  # one of TOKENS
     rules_requested = QtCore.pyqtSignal(str)  # the game whose auto-clipping should be opened
 
     _COVER = QtCore.QSize(92, 138)
@@ -645,15 +676,8 @@ class PageHeader(QtWidgets.QWidget):
         self._note = ""
         self._haze: QtGui.QImage | None = None
         self.tally = Tally(self)
-        self.chips: dict[str, QtWidgets.QPushButton] = {}
-        for key, label in _KINDS:
-            chip = QtWidgets.QPushButton(label, self)
-            chip.setObjectName("chip")
-            chip.setCheckable(True)
-            chip.setCursor(Qt.CursorShape.PointingHandCursor)
-            chip.setFixedHeight(34)
-            chip.clicked.connect(lambda _checked=False, k=key: self.kind_chosen.emit(k))
-            self.chips[key] = chip
+        self.chips = {key: self._chip(key, label, self.kind_chosen) for key, label in _KINDS}
+        self.tokens = {key: self._chip(key, label, self.token_clicked) for key, (label, _test) in TOKENS.items()}
         self.sort = QtWidgets.QComboBox(self)
         self.sort.setAccessibleName("Order")
         for key, label in catalog.SORTS.items():
@@ -675,16 +699,28 @@ class PageHeader(QtWidgets.QWidget):
         self.rules.clicked.connect(lambda: self.rules_requested.emit(self._game))
         self.rules.hide()
 
+    def _chip(self, key: str, label: str, clicked: Any) -> QtWidgets.QPushButton:
+        chip = QtWidgets.QPushButton(label, self)
+        chip.setObjectName("chip")
+        chip.setCheckable(True)
+        chip.setCursor(Qt.CursorShape.PointingHandCursor)
+        chip.setFixedHeight(34)
+        chip.clicked.connect(lambda _checked=False: clicked.emit(key))
+        return chip
+
     # -------------------------------------------------------------- content
 
-    def set_place(self, title: str, note: str, *, game: str = "", filters: bool = True) -> None:
-        """`game` turns the header into that game's page. `filters` shows the chips."""
+    def set_place(self, title: str, note: str, *, game: str = "", filters: bool = True, query: str | None = None) -> None:
+        """`game` turns the header into that game's page. `filters` shows the chips, and `query` those of a search."""
         if game != self._game:
             self._haze = self.games.haze(game) if game else None
         self._game, self._title, self._note = game, title, note
         self.rules.setVisible(bool(game) and game != "Desktop")
         for chip in self.chips.values():
             chip.setVisible(filters)
+        for word, chip in self.tokens.items():
+            chip.setVisible(query is not None)
+            chip.setChecked(word in (query or "").lower().split())
         self._place()
         self.update()
 
@@ -717,11 +753,12 @@ class PageHeader(QtWidgets.QWidget):
     def _place(self) -> None:
         margin = edge(self.width())
         y = self._bar_top()
-        x = margin
-        for chip in self.chips.values():
-            chip.adjustSize()
-            chip.move(x, y)
-            x += chip.width() + 8
+        for chips in (self.chips, self.tokens):  # only one of them is shown
+            x = margin
+            for chip in chips.values():
+                chip.adjustSize()
+                chip.move(x, y)
+                x += chip.width() + 8
         x = self.width() - margin
         for box in (self.sort, self.game):
             box.adjustSize()
@@ -801,6 +838,7 @@ class BrowseView(QtWidgets.QWidget):
     """The grid for all clips, favorites, one game or a search."""
 
     reset_requested = QtCore.pyqtSignal()  # leave the search
+    search_requested = QtCore.pyqtSignal(str)  # another search instead of this one
 
     def __init__(self, art: ArtStore, games: GameArt, preview: HoverPreview, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -817,6 +855,7 @@ class BrowseView(QtWidgets.QWidget):
         self.header.kind_chosen.connect(lambda kind: self._choose(kind=kind))
         self.header.sort_chosen.connect(lambda sort: self._choose(sort=sort))
         self.header.game_chosen.connect(lambda game: self._choose(game=game))
+        self.header.token_clicked.connect(self._toggle_token)
 
     # -------------------------------------------------------------- what is shown
 
@@ -838,10 +877,15 @@ class BrowseView(QtWidgets.QWidget):
         self.grid.verticalScrollBar().setValue(0)
         self.refresh()
 
+    def _toggle_token(self, token: str) -> None:
+        words = self.query.split()
+        others = [word for word in words if word.lower() != token]
+        self.search_requested.emit(" ".join(others if len(others) < len(words) else [*words, token]))
+
     def refresh(self) -> None:
         page = self.place[5:] if self.place.startswith("game:") else ""
         view = "favorites" if self.place == "favorites" else self.kind
-        clips = self.library.browse(query=self.query, game=page or self.game, view=view, sort=self.sort)
+        clips = search(self.library, self.query, game=page or self.game, view=view, sort=self.sort)
         self._show_header(page, len(clips))
         delegate = self.grid.delegate
         delegate.game_known = bool(page or self.game)
@@ -874,7 +918,7 @@ class BrowseView(QtWidgets.QWidget):
             header.tally.set_clips(own)
         else:
             title = {"clips": "Clips", "favorites": "Favorites"}.get(self.place, f"Results for “{self.query}”")
-            header.set_place(title, amount if count else "", filters=self.place == "clips")
+            header.set_place(title, amount if count else "", filters=self.place == "clips", query=self.query if self.place == "search" else None)
             header.set_games(self.library.games(), self.game)
             header.tally.hide()
         header.set_choice(self.kind, self.sort)
@@ -891,7 +935,7 @@ class BrowseView(QtWidgets.QWidget):
             return
         reset = "Show all clips"
         if self.place == "search":
-            hint = "Try a game, a play such as “ace”, a day such as “yesterday”, or one of your tags."
+            hint = "Try a game, a play such as “ace”, a day such as “yesterday”, one of your tags, or “unwatched”, “gold” and “favorites”."
             words = ("search", f"No clips match “{self.query}”", hint)
             reset = "Clear search"
         elif self.kind in _NOTHING:
@@ -943,6 +987,8 @@ class LibraryPage(QtWidgets.QWidget):
     start_requested = QtCore.pyqtSignal()
     hotkeys_requested = QtCore.pyqtSignal()
     hotkeys_declined = QtCore.pyqtSignal()
+    reel_requested = QtCore.pyqtSignal(list)
+    search_requested = QtCore.pyqtSignal(str)
     rules_requested = QtCore.pyqtSignal(str)  # game
     place_changed = QtCore.pyqtSignal(str)  # home, clips, favorites, search or game:<name>
     search_cleared = QtCore.pyqtSignal()
@@ -966,6 +1012,7 @@ class LibraryPage(QtWidgets.QWidget):
         last.feature.trim_requested.connect(self._trim)
         last.feature.starred.connect(self.favorite_toggled)
         last.feature.context.connect(self._context)
+        last.reel_requested.connect(self.reel_requested)
         last.see_all.connect(lambda game: self.show_place(f"game:{game}"))
         self.preview.changed.connect(last.feature.hold)
         for view in (self.browse.grid, last.list, last.before):
@@ -978,6 +1025,7 @@ class LibraryPage(QtWidgets.QWidget):
         welcome.start_requested.connect(self.start_requested)
         welcome.hotkeys_requested.connect(self.hotkeys_requested)
         self.browse.reset_requested.connect(self.search_cleared)
+        self.browse.search_requested.connect(self.search_requested)
         for bar in (self.home.verticalScrollBar(), self.browse.grid.verticalScrollBar()):
             bar.valueChanged.connect(lambda _value: self._on_scrolled())
         games.changed.connect(self._on_game_art)
@@ -987,6 +1035,7 @@ class LibraryPage(QtWidgets.QWidget):
     def _wire(self, view: ClipView) -> None:
         view.chosen.connect(self._play)
         view.starred.connect(self.favorite_toggled)
+        view.trim_requested.connect(self._trim)
         view.delete_requested.connect(self.delete_requested)
         view.context.connect(self._context)
         view.hovered.connect(lambda clip, v=view: self.preview.offer(v, clip))
@@ -1131,6 +1180,12 @@ class LibraryPage(QtWidgets.QWidget):
         if not live:
             self.preview.stop()
         self._sync_live()
+
+    def rest(self) -> None:
+        """Somebody is playing: stop every moving picture and give back the memory of the graphics card it used."""
+        self.set_live(False)
+        self.preview.stop()
+        self.home.last.feature.reset()
 
     def _on_scrolled(self) -> None:
         self.preview.stop()

@@ -11,7 +11,7 @@ from typing import Any, Callable
 from PyQt6 import QtCore, QtGui, QtWidgets
 
 from .. import autostart, catalog, daemon, integrations
-from ..config import expand_path, load_config, save_config
+from ..config import expand_path, load_config, runtime_dir, save_config
 from ..db import ClipDatabase
 from ..edit import Edit, Output
 from ..detector import detect_active_context
@@ -34,20 +34,31 @@ from . import motion
 from .art import ArtStore
 from .diagnostics_page import DiagnosticsPage
 from .editor_page import EditorPage
-from .exporting import ExportJob
+from .exporting import ExportJob, reel_of
 from .gameart import GameArt
-from .library_page import LibraryPage, Readiness
+from .library_page import LibraryPage, Readiness, search
 from .marks import key_text
 from .overlay_session import recording_since
 from .overlay_window import GameOverlay
-from .settings_page import SHORTCUT_LABELS, SettingsPage
+from .palette import Command, CommandPalette
+from .settings_page import SECTIONS, SHORTCUT_LABELS, SettingsPage
 from .shell import Shell, fade_in
-from .status import describe_autoclip, describe_hotkeys, describe_recorder, format_span, live_report, playing
+from .status import (
+    describe_autoclip,
+    describe_engine,
+    describe_hotkeys,
+    describe_recorder,
+    describe_sound,
+    format_span,
+    live_report,
+    playing,
+)
 from .widgets import Toast, quiet_focus
 
 Qt = QtCore.Qt
 
 _PAGE_LIBRARY, _PAGE_EDITOR, _PAGE_SETTINGS, _PAGE_DIAGNOSTICS = 0, 1, 2, 3
+_TICK_SHOWN, _TICK_HIDDEN = 2000, 6000  # how often to look at the recorder and the library, in milliseconds
 
 
 class TaskWorker(QtCore.QThread):
@@ -96,6 +107,8 @@ class ClipzWindow(QtWidgets.QMainWindow):
         self._starting = False
         self._fingerprint: tuple[int, int, int] | None = None
         self._doctor_text = "Running checks"
+        self._engine = ("Checking", "", "off")
+        self._clip_due = 0.0  # until when a clip that was asked for should appear
         self._force_quit = False
         self._quitting = False
         self._tray_hint_shown = False
@@ -103,6 +116,9 @@ class ClipzWindow(QtWidgets.QMainWindow):
         self._overlay_last_timestamp = time.time()
         self.shortcuts: list[QtGui.QShortcut] = []
         self.tray: QtWidgets.QSystemTrayIcon | None = None
+        self._tick_timer = QtCore.QTimer(self)
+        self._tick_timer.setInterval(_TICK_SHOWN)
+        self._tick_timer.timeout.connect(self._tick)
 
         self._build_ui()
         self.toast = Toast(self.centralWidget())
@@ -112,6 +128,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
         self.overlay.clip_watched.connect(self._mark_seen)
         self.overlay.list_toggled.connect(self._toggle_favorite)
         self.overlay.opened.connect(self._sync_live)
+        self.overlay.opened.connect(self._tick)  # it shows the library, which may be a few seconds old
         self.overlay.closed.connect(self._sync_live)
         self._apply_options()
 
@@ -131,14 +148,38 @@ class ClipzWindow(QtWidgets.QMainWindow):
         quiet_focus(self.centralWidget())
         self.stack.setFocus()
 
-        self._tick_timer = QtCore.QTimer(self)
-        self._tick_timer.timeout.connect(self._tick)
-        self._tick_timer.start(2000)
-        self._overlay_timer = QtCore.QTimer(self)
-        self._overlay_timer.timeout.connect(self._poll_overlay_event)
-        self._overlay_timer.start(700)
+        self._tick_timer.start()
+        self._watch_runtime_dir()
         QtCore.QTimer.singleShot(800, self._autostart_daemon)
         QtCore.QTimer.singleShot(1500, self._auto_setup_games)
+
+    def _watch_runtime_dir(self) -> None:
+        """The recorder leaves its news in this folder, so nothing has to ask for it all the time."""
+        self._overlay_timer = QtCore.QTimer(self)  # only for a folder that can't be watched
+        self._overlay_timer.setInterval(4000)
+        self._overlay_timer.timeout.connect(self._poll_overlay_event)
+        self._news = QtCore.QTimer(self)  # a file that is replaced changes the folder more than once
+        self._news.setSingleShot(True)
+        self._news.setInterval(120)
+        self._news.timeout.connect(self._on_runtime_news)
+        self._watcher = QtCore.QFileSystemWatcher(self)
+        self._watcher.directoryChanged.connect(lambda _path: self._news.start())
+        folder = runtime_dir()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        if not self._watcher.addPath(str(folder)):
+            self._overlay_timer.start()
+
+    def _on_runtime_news(self) -> None:
+        if self._quitting:
+            return
+        if not self._watcher.directories():  # the folder itself was removed, and Qt forgets it then
+            self._overlay_timer.start()
+        self._poll_overlay_event()
+        if daemon.status_path().exists() != (self._status is not None):  # the recorder came or went
+            self._tick()
 
     # ------------------------------------------------------------------ UI construction
 
@@ -146,6 +187,8 @@ class ClipzWindow(QtWidgets.QMainWindow):
         self.shell = Shell(self.app_icon, self.games)
         self.setCentralWidget(self.shell)
         self.stack = self.shell.stack
+        self.commands = CommandPalette(self.shell)
+        self.shell.resized.connect(self.commands.dismiss)
         self.library_page = LibraryPage(self.art, self.games)
         self.editor_page = EditorPage(self.art, self.games)
         self.settings_page = SettingsPage(self.games)
@@ -167,6 +210,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
 
         panel = self.shell.status_panel
         panel.replay_toggled.connect(self._toggle_daemon)
+        panel.eco_toggled.connect(self._set_eco)
         panel.hotkeys_requested.connect(self._on_panel_hotkeys)
         panel.settings_requested.connect(self._open_settings_section)
         panel.screenshot_requested.connect(self._take_screenshot)
@@ -185,9 +229,12 @@ class ClipzWindow(QtWidgets.QMainWindow):
         page.rules_requested.connect(lambda game: self._open_settings_section(f"game:{game}"))
         page.hotkeys_declined.connect(self._decline_hotkeys)
         page.search_cleared.connect(strip.close_search)
+        page.search_requested.connect(strip.search_for)
+        page.reel_requested.connect(self._make_reel)
         page.place_changed.connect(lambda _place: self._sync_rail())
 
         editor = self.editor_page
+        self.commands.closed.connect(lambda: editor.set_covered(False))
         editor.back_requested.connect(lambda: self._show_page(_PAGE_LIBRARY))
         editor.neighbour_requested.connect(self._open_neighbour)
         editor.fullscreen_requested.connect(self._set_fullscreen)
@@ -284,6 +331,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
         if index != _PAGE_EDITOR and self.isFullScreen():
             self._set_fullscreen(False)
         self.shell.status_panel.dismiss()
+        self.commands.dismiss()
         moved = index != self.stack.currentIndex()
         self.stack.setCurrentIndex(index)
         self._sync_rail()
@@ -329,12 +377,30 @@ class ClipzWindow(QtWidgets.QMainWindow):
             self.settings_page.show_section(section)
 
     def _sync_live(self) -> None:
-        """Moving previews and new artwork only while somebody is looking."""
+        """Moving previews and new artwork only while somebody is looking, and nothing at all next to a running game."""
         shown = self.isVisible() and not self.isMinimized()
         live = shown and self.isActiveWindow()
-        self.art.set_active(shown or self.overlay.is_open())
-        in_library = self.stack.currentIndex() == _PAGE_LIBRARY
-        self.library_page.set_live(live and in_library)
+        resting = not shown or (not live and bool(playing(self._status)))
+        self.art.set_active(not resting or self.overlay.is_open())
+        if resting:
+            self.library_page.rest()
+        else:
+            self.library_page.set_live(live and self.stack.currentIndex() == _PAGE_LIBRARY)
+        self._pace()
+
+    def _pace(self) -> None:
+        """Look less often while the window can't be seen, unless a clip is about to arrive."""
+        shown = self.isVisible() and not self.isMinimized()
+        wanted = _TICK_SHOWN if shown or time.monotonic() < self._clip_due else _TICK_HIDDEN
+        if wanted == self._tick_timer.interval():
+            return
+        self._tick_timer.setInterval(wanted)
+        if shown and self._tick_timer.isActive():  # what the window shows may be a few seconds old
+            QtCore.QTimer.singleShot(0, self._tick)
+
+    def _expect_clip(self) -> None:
+        self._clip_due = time.monotonic() + 20.0
+        self._pace()
 
     def changeEvent(self, event: QtCore.QEvent) -> None:  # noqa: N802
         super().changeEvent(event)
@@ -371,6 +437,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
         self.editor_page.autoplay_next = bool(options.get("autoplay_next", True))
         self.overlay.set_config(self.cfg)
         strip = self.shell.strip
+        self.shell.rail.set_settings_key(str(self.cfg.get("shortcuts", {}).get("open_settings", "")))
         strip.set_keys(self.cfg.get("shortcuts", {}))
         strip.set_quality(self._quality_text())
 
@@ -429,8 +496,84 @@ class ClipzWindow(QtWidgets.QMainWindow):
         for action, callback in self._action_map().items():
             _register(str(configured.get(action, "")).strip(), callback)
         _register("Ctrl+F", self._start_search)
+        _register("Ctrl+K", self._toggle_palette)
         _register("F5", self._manual_refresh)
         _register("Esc", self._escape)
+
+    def _toggle_palette(self) -> None:
+        if self.commands.isVisible():
+            self.commands.dismiss()
+        elif not self.overlay.is_open():  # the overlay is a window of its own, on top of a game
+            self.shell.status_panel.dismiss()
+            self.editor_page.set_covered(True)
+            self.commands.open(self._all_commands(), self._clip_commands)
+
+    def _all_commands(self) -> list[Command]:
+        """What the command palette offers besides clips."""
+        keys = self.cfg.get("shortcuts", {})
+        running = self._status is not None or self._starting
+        recording = recording_since(self._status) is not None
+        eco = bool(self.cfg["recorder"].get("only_record_when_gaming"))
+
+        def do(title: str, glyph: str, run: Callable[[], Any], action: str = "", words: str = "") -> Command:
+            return Command("Actions", title, glyph, run, key=str(keys.get(action, "")), words=words)
+
+        def go(title: str, glyph: str, run: Callable[[], Any], key: str = "", words: str = "") -> Command:
+            return Command("Go to", title, glyph, run, key=key, words=words)
+
+        def highlights() -> None:
+            self.shell.strip.close_search()
+            self.library_page.show_place("clips", kind="auto")
+            self._show_page(_PAGE_LIBRARY)
+
+        return [
+            do("Save clip", "save", lambda: self._save_clip(None), "save_clip"),
+            do("Save last 30 seconds", "clock30", lambda: self._save_clip(30), "save_30s", "clip"),
+            do("Take screenshot", "camera", self._take_screenshot, "screenshot", "picture"),
+            do(
+                "Stop recording" if recording else "Start recording", "record", self._toggle_recording_shortcut,
+                "toggle_recording", "start stop continuous record",
+            ),
+            do("Add bookmark", "bookmark", self._drop_bookmark, "bookmark"),
+            do(
+                "Turn off the replay buffer" if running else "Turn on the replay buffer", "power", self._toggle_daemon,
+                words="toggle start stop recorder",
+            ),
+            do(
+                "Turn off Game-only Eco" if eco else "Turn on Game-only Eco", "gamepad", lambda: self._set_eco(not eco),
+                words="toggle mode gpu only record while a game is running",
+            ),
+            do("Open clips folder", "folder", self._open_clips_folder, words="files"),
+            do("Run diagnostics", "pulse", lambda: self._show_page(_PAGE_DIAGNOSTICS), words="check report problem"),
+            go("Home", "home", lambda: self._go("home")),
+            go("All clips", "clips", lambda: self._go("clips"), words="library"),
+            go("Favorites", "star", lambda: self._go("favorites")),
+            go("Highlights", "bolt", highlights, words="auto plays best"),
+            go("Unwatched clips", "play", lambda: self.shell.strip.search_for("unwatched"), words="new"),
+            go("Settings", "gear", lambda: self._show_page(_PAGE_SETTINGS), str(keys.get("open_settings", "")), "options"),
+            *(
+                go(f"{label} settings", "settings", lambda key=key: self._open_settings_section(key), words="options")
+                for key, label in SECTIONS
+            ),
+            go("Diagnostics", "pulse", lambda: self._show_page(_PAGE_DIAGNOSTICS)),
+            *(
+                Command(
+                    "Games", name, "gamepad", lambda name=name: self._go(f"game:{name}"),
+                    note=f"{count} clip{'' if count == 1 else 's'}", words="game",
+                )
+                for name, count in self.library_page.library.games()
+            ),
+        ]  # fmt: skip
+
+    def _clip_commands(self, query: str) -> list[Command]:
+        """The newest clips that answer the query."""
+        return [
+            Command(
+                "Recent clips", catalog.title_of(clip), "film", lambda clip=clip: self._play(clip),
+                note=f"{catalog.game_of(clip)}, {catalog.when_short(clip)}",
+            )
+            for clip in search(self.library_page.library, query)[:6]
+        ]  # fmt: skip
 
     def _apply_hotkeys(self) -> None:
         shortcuts = self.cfg.get("shortcuts", {})
@@ -455,6 +598,31 @@ class ClipzWindow(QtWidgets.QMainWindow):
             status = f"{state.status}: {state.detail}" if state and state.detail else (state.status if state else "in-app")
             lines.append(f"{label:<30} {sequence:<18} {status}")
         return lines
+
+    def _set_eco(self, on: bool) -> None:
+        """Record only while a game runs, so that the graphics card rests on the desktop."""
+        recorder = self.cfg["recorder"]
+        before = bool(recorder.get("only_record_when_gaming"))
+        if on == before or self._daemon_busy:
+            self._update_status_widgets()  # puts the switch back
+            return
+        recorder["only_record_when_gaming"] = on
+        try:
+            save_config(self.cfg)
+        except OSError as exc:
+            recorder["only_record_when_gaming"] = before
+            self._update_status_widgets()
+            self._warn("Couldn't save settings", str(exc))
+            return
+        if self.settings_page.is_dirty():
+            self.settings_page.s_eco.setChecked(on)
+        else:
+            self.settings_page.load(self.cfg)
+        if self._status is not None or self._starting:
+            self._restart_daemon()
+        else:
+            self._update_status_widgets()
+        self._notify("Clipz now records only while you play." if on else "Clipz now records all the time.", "success")
 
     def _turn_on_hotkeys(self) -> None:
         """One click from "only works in Clipz" to "works inside games"."""
@@ -518,6 +686,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
     def _save_from_overlay(self, seconds: int | None) -> None:
         """The clip should end when the overlay opened, not show the overlay itself."""
         if save_from_overlay(seconds, self.overlay.opened_at, game=self.overlay.current_game()):
+            self._expect_clip()
             self._notify("Saving your clip", action="save_30s" if seconds == 30 else "save_clip")
         else:
             self._notify("The replay buffer is off. Turn it on first.", "error", 5000)
@@ -535,6 +704,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
         if timestamp <= self._overlay_last_timestamp:
             return
         self._overlay_last_timestamp = timestamp
+        self._expect_clip()
         self.overlay.show_auto_clip_event(str(event.get("game", "")), str(event.get("label", "Highlight")))
 
     def _save_clip(self, seconds: int | None) -> None:
@@ -544,6 +714,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
         if not trigger_save_clip(trigger="Manual", seconds=seconds):
             self._notify("The replay buffer is off. Turn it on first.", "error", 5000)
             return
+        self._expect_clip()
         self._notify("Saving your clip", action="save_30s" if seconds == 30 else "save_clip")
 
     def _take_screenshot(self) -> None:
@@ -682,6 +853,8 @@ class ClipzWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------ live status
 
     def _tick(self) -> None:
+        if self._quitting:
+            return
         status = daemon.read_status()
         starting = False
         proc = self._daemon_proc
@@ -693,9 +866,14 @@ class ClipzWindow(QtWidgets.QMainWindow):
                 self._daemon_proc = None
                 if code != 0:
                     self._notify("The replay buffer stopped unexpectedly. See Diagnostics for details.", "error", 7000)
+        game_changed = bool(playing(status)) != bool(playing(self._status))
         self._status = status
         self._starting = starting
         self._update_status_widgets()
+        if game_changed:
+            self._sync_live()
+        else:
+            self._pace()
         since = recording_since(status)
         self.shell.strip.set_recording(None if since is None else time.time() - since)
         self._check_for_new_clips()
@@ -717,6 +895,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
         self.shell.status_panel.set_status(
             replay, autoclip, hotkeys,
             running=running, busy=self._daemon_busy, global_on=bool(shortcuts.get("global_enabled")),
+            eco=bool(self.cfg["recorder"].get("only_record_when_gaming")),
         )  # fmt: skip
         self.settings_page.rules.set_live(game, ((self._status or {}).get("autoclip") or {}).get("source"))
         self.overlay.set_status(self._status, replay, autoclip, running=running, busy=self._daemon_busy)
@@ -740,13 +919,16 @@ class ClipzWindow(QtWidgets.QMainWindow):
         if rerun:
             self.diagnostics_page.set_busy(True)
 
-            def done(text: str) -> None:
-                self._doctor_text = text
+            def work() -> tuple[str, tuple[str, str, str]]:
+                return run_doctor(self.cfg), describe_engine(shutil.which("ffmpeg") or "", recorder_unavailable_reason(self.cfg) or "")
+
+            def done(result: tuple[str, tuple[str, str, str]]) -> None:
+                self._doctor_text, self._engine = result
                 self.diagnostics_page.set_busy(False)
                 self._refresh_diagnostics(rerun=False)
 
             self._run_task(
-                lambda: run_doctor(self.cfg),
+                work,
                 done,
                 on_error=lambda message: (
                     setattr(self, "_doctor_text", f"Checks failed: {message}"),
@@ -757,10 +939,17 @@ class ClipzWindow(QtWidgets.QMainWindow):
         report = live_report(self._status, self.cfg, self._hotkey_lines())
         self.diagnostics_page.set_report(f"{report}\n\n{self._doctor_text}")
         self.diagnostics_page.set_log(read_recorder_log_tail(40) or "")
+        self.diagnostics_page.set_summary(
+            replay=describe_recorder(self._status, self.cfg, starting=self._starting),
+            sound=describe_sound(self._status, self.cfg),
+            hotkeys=describe_hotkeys(self.hotkeys.enabled, self.hotkeys.summary(), self.hotkeys.states),
+            engine=self._engine,
+        )
 
     # ------------------------------------------------------------------ library
 
     def _start_search(self) -> None:
+        self.commands.dismiss()
         if self.isFullScreen():
             self._set_fullscreen(False)
         self.shell.strip.open_search()
@@ -820,6 +1009,8 @@ class ClipzWindow(QtWidgets.QMainWindow):
         """One step back, whatever is on top."""
         if self.overlay.is_open():
             self.overlay.dismiss()
+        elif self.commands.isVisible():
+            self.commands.dismiss()
         elif self.shell.status_panel.isVisible():
             self.shell.status_panel.dismiss()
         elif self.isFullScreen():
@@ -1035,15 +1226,46 @@ class ClipzWindow(QtWidgets.QMainWindow):
         marks = edit.moved_marks(catalog.marks(clip))
         keep = (lambda path: self._add_export(path, clip, trigger, marks)) if output.kind == "video" else None
         job = ExportJob(Path(str(clip["filepath"])), edit, target, output, keep, self)
+
+        def saved(path: str) -> None:
+            self.editor_page.show_export(clip_id, path)
+            self._notify(f"Exported {Path(path).name}", "success", 5000)
+
+        self._start_export(job, saved)
+
+    def _make_reel(self, clips: list[dict[str, Any]]) -> None:
+        """One video with the plays of a whole session."""
+        if self._export_job is not None:
+            self._notify("Another export is still running. Try again when it is done.")
+            return
+        reel = reel_of(clips)
+        files = {part.path for part in reel.parts}
+        if len(files) < 2:
+            self._notify("A highlight reel needs at least two clips that are still on the disk.", "error", 5000)
+            return
+        first = next(clip for clip in clips if str(Path(str(clip["filepath"]))) == reel.parts[0].path)
+        named = Path(reel.parts[0].path).with_name(f"{sanitize_segment(catalog.game_of(first))}.mp4")
+        target = self._derived_path({"filepath": named}, "highlight_reel", ".mp4")  # named after the game, not the first play
+        keep = lambda path: self._add_export(path, first, "Edited", [])  # noqa: E731
+        job = ExportJob(Path(str(first["filepath"])), reel, target, Output(), keep, self)
+
+        def saved(path: str) -> None:
+            self._notify("Your highlight reel is ready", "success", 5000)
+            if self.isActiveWindow() and self.stack.currentIndex() == _PAGE_LIBRARY:  # never start playing next to a game
+                self._open_export(path)
+
+        self._start_export(job, saved)
+        self._notify(f"Making a highlight reel from {len(files)} clips", duration_ms=6000)
+
+    def _start_export(self, job: ExportJob, done: Callable[[str], None]) -> None:
         self._export_job = job
         editor = self.editor_page
         editor.set_exporting(True)
 
         def saved(path: str) -> None:
-            editor.show_export(clip_id, path)
             self._fingerprint = self.db.fingerprint()
             self._reload_library()
-            self._notify(f"Exported {Path(path).name}", "success", 5000)
+            done(path)
 
         def over() -> None:
             """The thread has ended, whatever came of it."""

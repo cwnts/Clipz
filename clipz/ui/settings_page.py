@@ -31,7 +31,7 @@ Qt = QtCore.Qt
 
 SHORTCUT_LABELS: dict[str, str] = {**HOTKEY_LABELS, "open_settings": "Open settings"}
 
-_SECTIONS = [
+SECTIONS = [
     ("general", "General"),
     ("capture", "Recording"),
     ("library", "Library"),
@@ -189,7 +189,7 @@ class SettingsPage(QtWidgets.QWidget):
             "overlay": self._build_overlay,
             "shortcuts": self._build_shortcuts,
         }
-        for index, (key, label) in enumerate(_SECTIONS):
+        for index, (key, label) in enumerate(SECTIONS):
             button = QtWidgets.QPushButton(label)
             button.setObjectName("navButton")
             button.setCheckable(True)
@@ -239,7 +239,7 @@ class SettingsPage(QtWidgets.QWidget):
         super().resizeEvent(event)
 
     def show_section(self, key: str) -> None:
-        for index, (name, _label) in enumerate(_SECTIONS):
+        for index, (name, _label) in enumerate(SECTIONS):
             if name == key:
                 button = self._nav_group.button(index)
                 button.setChecked(True)
@@ -303,9 +303,11 @@ class SettingsPage(QtWidgets.QWidget):
         self._bind(section, key, widget, "dspin")
         return widget
 
-    def _choice(self, section: str, key: str, options: list[tuple[str, str]], *, editable: bool = False) -> Choice:
+    def _choice(
+        self, section: str, key: str, options: list[tuple[str, str]], *, editable: bool = False, fallback: str = ""
+    ) -> Choice:
         widget = Choice(options, editable=editable)
-        self._bind(section, key, widget, "choice")
+        self._bind(section, key, widget, "choice", fallback)
         return widget
 
     def _line(self, section: str, key: str, placeholder: str = "", fallback: str = "") -> QtWidgets.QLineEdit:
@@ -438,11 +440,12 @@ class SettingsPage(QtWidgets.QWidget):
                     control_width=_FIELD,
                 )
             )
+        self.s_eco = self._toggle("recorder", "only_record_when_gaming")
         buffer.add_row(
             setting_row(
                 "Only record while a game is running",
                 "Nothing is recorded on the desktop, which saves power. Clipz must recognise the game for this.",
-                self._toggle("recorder", "only_record_when_gaming"),
+                self.s_eco,
             )
         )
 
@@ -483,6 +486,19 @@ class SettingsPage(QtWidgets.QWidget):
                 "Quality",
                 "Higher looks better and makes bigger files. 20 Mbit/s suits 1080p at 60 fps.",
                 self.s_quality,
+                control_width=_FIELD,
+            )
+        )
+        picture.add_row(
+            setting_row(
+                "GPU Eco mode",
+                "How much of the graphics card the recorder may use. Saving more leaves more for your game.",
+                self._choice(
+                    "recorder",
+                    "gpu_eco_mode",
+                    [("auto", "Automatic (recommended)"), ("eco", "Maximum GPU savings"), ("quality", "Maximum quality")],
+                    fallback="auto",
+                ),
                 control_width=_FIELD,
             )
         )
@@ -960,7 +976,7 @@ class SettingsPage(QtWidgets.QWidget):
             for binding in self._bindings:
                 value = cfg.get(binding.section, {}).get(binding.key)
                 if value is None:
-                    value = DEFAULT_CONFIG.get(binding.section, {}).get(binding.key, "")
+                    value = DEFAULT_CONFIG.get(binding.section, {}).get(binding.key, binding.fallback)
                 self._write(binding, value)
             self.s_quality.set_mode(str(cfg.get("recorder", {}).get("bitrate_mode", "cbr")) if _IS_LINUX else "cbr")
             tracks = [str(t) for t in cfg.get("recorder", {}).get("audio_tracks", [])]
@@ -986,7 +1002,9 @@ class SettingsPage(QtWidgets.QWidget):
         """The loaded config with every edited control written back."""
         cfg = copy.deepcopy(self._cfg)
         for binding in self._bindings:
-            cfg.setdefault(binding.section, {})[binding.key] = self._read(binding)
+            value, section = self._read(binding), cfg.setdefault(binding.section, {})
+            if binding.key in section or value != binding.fallback:  # a setting nobody touched stays out of the file
+                section[binding.key] = value
         tracks = [t for t in cfg["recorder"].get("audio_tracks", []) if t not in {"default_output", "default_input"}]
         if self.s_audio_system.isChecked():
             tracks.insert(0, "default_output")

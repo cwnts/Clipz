@@ -12,6 +12,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .. import sysinfo
+
 _NVIDIA = "0x10de"
 
 
@@ -36,6 +38,21 @@ def decoders() -> str:
     return "vaapi,vdpau"
 
 
+def _choose_audio_backend() -> None:
+    """Keep Qt away from PipeWire when no PipeWire server is running; it then uses PulseAudio, or no sound.
+
+    Qt tries PipeWire as soon as its library is installed. Without a server it starts PipeWire's thread and stops it
+    again at once. Now and then the thread misses that request, and the first sound output never finishes opening.
+    """
+    if not sysinfo.IS_LINUX or os.environ.get("QT_AUDIO_BACKEND"):
+        return
+    server = os.environ.get("PIPEWIRE_REMOTE") or "pipewire-0"
+    folders = [os.environ.get(name) for name in ("PIPEWIRE_RUNTIME_DIR", "XDG_RUNTIME_DIR")]
+    if not any(folder and Path(folder, server).exists() for folder in folders):
+        os.environ["QT_AUDIO_BACKEND"] = "pulseaudio"
+
+
+_choose_audio_backend()  # before Qt Multimedia loads, whoever imports it first
 # A choice the user made in the environment always wins. Clipz never encodes through Qt, so that list is empty.
 os.environ.setdefault("QT_FFMPEG_DECODING_HW_DEVICE_TYPES", decoders())
 os.environ.setdefault("QT_FFMPEG_ENCODING_HW_DEVICE_TYPES", ",")

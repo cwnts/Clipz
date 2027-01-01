@@ -8,8 +8,24 @@ from typing import Any, Callable
 
 from PyQt6 import QtCore
 
-from ..edit import Cancelled, Edit, Output, export
+from .. import catalog
+from ..edit import Cancelled, Edit, Output, export, joined
 from . import captions
+
+
+def reel_of(clips: list[catalog.Clip]) -> Edit:
+    """The plays of several clips in one video, in the order they happened. Clips saved by hand only count without plays."""
+    usable = [
+        clip for clip in clips
+        if not catalog.edit_label(clip) and float(clip.get("duration_sec") or 0.0) > 0 and Path(str(clip["filepath"])).is_file()
+    ]  # fmt: skip
+    plays = [clip for clip in usable if catalog.rank(clip) > 0]
+    pieces: list[tuple[Path, float, float]] = []
+    for clip in sorted(plays if len(plays) > 1 else usable, key=lambda clip: float(clip.get("created_at") or 0.0)):
+        cut = Edit(float(clip["duration_sec"]))
+        cut.keep_only([moment.at for moment in catalog.moments(clip)] or [catalog.key_moment(clip)])
+        pieces += [(Path(str(clip["filepath"])), part.start, part.end) for part in cut.parts]
+    return joined(pieces)
 
 
 class ExportJob(QtCore.QThread):
