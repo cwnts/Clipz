@@ -96,6 +96,7 @@ jobs:
           .venv/Scripts/pyinstaller --noconfirm --clean --distpath dist --workpath build packaging/clipz.spec
           mkdir -p dist/Clipz/ffmpeg
           cp build/ffmpeg/bin/* build/ffmpeg/LICENSE.txt dist/Clipz/ffmpeg/
+          .venv/Scripts/python packaging/windows/build_audio_helper.py dist/Clipz/ffmpeg/clipz-win-audio.exe
           cp LICENSE dist/Clipz/LICENSE.txt
           cp THIRD_PARTY_NOTICES.md clipz/ui/fonts/OFL.txt dist/Clipz/
           (cd dist && 7z a -tzip -mx=7 -bso0 "Clipz-$VERSION-windows-x64.zip" Clipz)

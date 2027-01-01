@@ -177,6 +177,7 @@ def _cmd_daemon(cfg: dict[str, Any], with_ui: bool) -> int:
             {
                 "started_at": started_at,
                 "game": {"name": game.name, "app_id": game.app_id, "since": game.since} if game else None,
+                "gpu": sysinfo.gpu_summary(max_age_sec=8.0),
                 "recorder": {
                     "state": state,
                     "running": process is not None,
@@ -184,6 +185,8 @@ def _cmd_daemon(cfg: dict[str, Any], with_ui: bool) -> int:
                     "error": recorder_error,
                     "game": game.name if game else "",
                     "replay_seconds": int(cfg.get("recorder", {}).get("replay_seconds", 60)),
+                    "eco_mode": str(cfg.get("recorder", {}).get("gpu_eco_mode", "auto")),
+                    "only_when_gaming": only_when_gaming,
                     "warning": replay.warning if process else "",
                 },
                 "autoclip": autoclip.status(),
@@ -382,6 +385,13 @@ def build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--exact", "--accurate", dest="accurate", action="store_true", help="Cut on the exact frame, which takes longer")
     tr.add_argument("-o", "--output", type=Path, default=None, help="Output file path")
 
+    st = sub.add_parser("smart-trim", help="Automatically find the best action moments in a clip and trim to them")
+    st.add_argument("file", type=Path, help="Input clip path")
+    st.add_argument("--max-moments", type=int, default=3, help="Maximum action moments to keep (default: 3)")
+    st.add_argument("--before", type=float, default=4.0, help="Seconds to keep before each action peak")
+    st.add_argument("--after", type=float, default=2.5, help="Seconds to keep after each action peak")
+    st.add_argument("-o", "--output", type=Path, default=None, help="Output file path")
+
     cp = sub.add_parser("compress", help="Make a clip small enough to share, for example 10 MB for Discord")
     cp.add_argument("file", type=Path, help="Input clip path")
     cp.add_argument("--target-mb", type=float, default=10.0, help="Largest file size in MB (default: 10)")
@@ -503,6 +513,25 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "trim":
         out = trim_clip(args.file, args.start, args.end, output_path=args.output, accurate=args.accurate)
+        print(out)
+        return 0
+    if args.command == "smart-trim":
+        from . import edit as clip_edit
+        from . import tools as clip_tools
+
+        info = clip_tools.probe_media(args.file)
+        if info.duration_sec <= 0:
+            print(f"Error: cannot read clip {args.file}", file=sys.stderr)
+            return 1
+        detector_fn = getattr(clip_tools, "detect_action_moments", None)
+        found = detector_fn(args.file, max_moments=max(1, args.max_moments)) if callable(detector_fn) else []
+        peaks = [float(at) for at, _label in found] or [
+            clip_tools.pick_still_time(args.file, info.duration_sec, info.duration_sec * 0.6)
+        ]
+        ed = clip_edit.Edit(info.duration_sec)
+        ed.keep_only(peaks, before=max(0.5, args.before), after=max(0.5, args.after))
+        target = args.output or args.file.with_name(f"{args.file.stem}_highlights.mp4")
+        out = clip_edit.export(args.file, ed, target)
         print(out)
         return 0
     if args.command == "compress":

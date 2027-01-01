@@ -65,11 +65,20 @@ def _recorder_lines(cfg: dict[str, Any]) -> list[str]:
 
 
 def _windows_sound_lines() -> list[str]:
+    from . import win_audio
     from .ffbuffer import list_dshow_audio_devices, pick_system_audio_device
 
+    wasapi = win_audio.status()
+    if wasapi.get("loopback"):
+        speaker = wasapi.get("speaker") or "default Windows output"
+        mic = wasapi.get("microphone") or "none"
+        return [
+            f"  System audio: recorded directly via built-in WASAPI ({speaker})",
+            f"  Microphone: {mic}",
+        ]
     devices = list_dshow_audio_devices()
     loopback = pick_system_audio_device(devices)
-    missing = "NOT AVAILABLE. Enable Stereo Mix or install virtual-audio-capturer, then pick it in Settings under Recording"
+    missing = "NOT AVAILABLE. Enable Stereo Mix or use the packaged Clipz app with built-in WASAPI audio"
     return [
         f"  Audio devices: {', '.join(devices) if devices else 'none'}",
         f"  System audio: {loopback or missing}",
@@ -109,17 +118,21 @@ def _dependencies() -> list[tuple[str, bool, str]]:
     """(program, whether Clipz needs it, how to get it or what it is for)."""
     if not sysinfo.IS_LINUX:
         hint = sysinfo.ffmpeg_install_hint()
-        extra = [(macos.HELPER, False, "part of the Clipz app: captures the screen together with its sound")] if sysinfo.IS_MACOS else []
+        extra = (
+            [(macos.HELPER, False, "part of the Clipz app: captures the screen together with its sound")]
+            if sysinfo.IS_MACOS
+            else [("clipz-win-audio.exe", False, "part of the Clipz app: captures Windows system audio directly")]
+        )
         return [("ffmpeg", True, hint), ("ffprobe", True, hint), *extra]
     return [
-        ("gpu-screen-recorder", False, "sudo pacman -S gpu-screen-recorder, the best recorder on Linux"),
-        ("ffmpeg", True, "sudo pacman -S ffmpeg"),
-        ("ffprobe", True, "sudo pacman -S ffmpeg"),
-        ("notify-send", False, "sudo pacman -S libnotify"),
-        ("pw-record", False, "sudo pacman -S pipewire"),
+        ("gpu-screen-recorder", False, "optional zero-copy GPU recorder (built-in fallback available)"),
+        ("ffmpeg", True, "bundled in AppImage and self-contained installs"),
+        ("ffprobe", True, "bundled in AppImage and self-contained installs"),
+        ("notify-send", False, "optional (built-in DBus notifications active)"),
+        ("pw-record", False, "optional (built-in ffmpeg audio listener active)"),
         ("hyprctl", False, "finds the active window on Hyprland"),
         ("kdotool", False, "finds the active window on KDE Plasma"),
-        ("xdotool", False, "finds the active window on X11"),
+        ("xdotool", False, "optional on X11 (built-in X11 window lookup active)"),
     ]
 
 
@@ -183,6 +196,15 @@ def run_doctor(cfg: dict[str, Any]) -> str:
         lines.append(f"Recorder PID: {read_recorder_pid() or 'not running'}")
     context = detect_active_context(cfg)
     lines.append(f"Playing now:  {context.game_name if context.is_game else 'no game'}")
+    gpu = sysinfo.gpu_summary()
+    if gpu:
+        gpu_name = gpu.get("name") or "Graphics card"
+        parts = [f"{gpu.get('gpu_percent', 0)}% load"]
+        if "encoder_percent" in gpu:
+            parts.append(f"{gpu['encoder_percent']}% encoder")
+        if gpu.get("vram_total_mb"):
+            parts.append(f"{gpu.get('vram_used_mb', 0)}/{gpu['vram_total_mb']} MiB VRAM")
+        lines.append(f"Graphics:     {gpu_name} ({', '.join(parts)})")
 
     lines += ["", "Recorder:", *_recorder_lines(cfg)]
     if sysinfo.IS_WINDOWS and shutil.which("ffmpeg"):

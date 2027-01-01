@@ -12,17 +12,23 @@ COLOR_DIR="${HOME}/.local/share/color-schemes"
 VERSION="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "${SCRIPT_DIR}/clipz/__init__.py")"
 PACKAGES=(python python-pyqt6 qt6-svg qt6-multimedia qt6-multimedia-ffmpeg layer-shell-qt gpu-screen-recorder ffmpeg libnotify)
 
-if command -v pacman >/dev/null 2>&1; then
+SELF_CONTAINED=0
+for arg in "$@"; do
+    case "$arg" in
+        --self-contained|--bundle|--no-sudo) SELF_CONTAINED=1 ;;
+    esac
+done
+
+if [ "${SELF_CONTAINED}" -eq 0 ] && command -v pacman >/dev/null 2>&1; then
     echo "==> Installing Clipz dependencies with pacman..."
-    # Ask for the password in this terminal; without one, use the askpass helper.
+    # Ask for the password in this terminal; without one, use the askpass helper or fall back to self-contained install.
     if [ -t 0 ]; then
-        sudo pacman -S --needed --noconfirm "${PACKAGES[@]}"
+        sudo pacman -S --needed --noconfirm "${PACKAGES[@]}" || SELF_CONTAINED=1
     else
-        sudo -A pacman -S --needed --noconfirm "${PACKAGES[@]}"
+        sudo -A pacman -S --needed --noconfirm "${PACKAGES[@]}" || SELF_CONTAINED=1
     fi
 else
-    echo "Warning: pacman not found. Install your distribution's packages for: ${PACKAGES[*]}"
-    echo "On other distributions the Clipz AppImage from the release page is easier: it only needs gpu-screen-recorder or ffmpeg."
+    SELF_CONTAINED=1
 fi
 
 echo "==> Installing Clipz ${VERSION} into ${PREFIX}..."
@@ -31,9 +37,42 @@ rm -rf "${LIB_DIR}/clipz"
 cp -r "${SCRIPT_DIR}/clipz" "${LIB_DIR}/clipz"
 find "${LIB_DIR}/clipz" -type d -name __pycache__ -prune -exec rm -rf -- {} +
 
-install -m 755 "${SCRIPT_DIR}/bin/clipz" "${BIN_DIR}/clipz"
-install -m 755 "${SCRIPT_DIR}/bin/clipz-app" "${BIN_DIR}/clipz-app"
-install -m 755 "${SCRIPT_DIR}/bin/clipz-hook" "${BIN_DIR}/clipz-hook"
+if [ "${SELF_CONTAINED}" -eq 1 ]; then
+    echo "==> Setting up self-contained Python runtime & bundled FFmpeg (zero system packages needed)..."
+    python3 -m venv "${LIB_DIR}/venv"
+    "${LIB_DIR}/venv/bin/python" -m pip install -q --disable-pip-version-check --upgrade PyQt6
+    if [ ! -x "${LIB_DIR}/ffmpeg/bin/ffmpeg" ]; then
+        "${LIB_DIR}/venv/bin/python" "${SCRIPT_DIR}/packaging/fetch_ffmpeg.py" "${LIB_DIR}/ffmpeg"
+    fi
+    cat > "${BIN_DIR}/clipz" << 'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="${HOME}/.local/lib/clipz"
+export PATH="${ROOT}/ffmpeg/bin:${PATH}"
+export LD_LIBRARY_PATH="${ROOT}/ffmpeg/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+export PYTHONPATH="${ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+exec "${ROOT}/venv/bin/python" -m clipz "$@"
+EOF
+    cat > "${BIN_DIR}/clipz-app" << 'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="${HOME}/.local/lib/clipz"
+export PATH="${ROOT}/ffmpeg/bin:${PATH}"
+export LD_LIBRARY_PATH="${ROOT}/ffmpeg/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+export PYTHONPATH="${ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+exec "${ROOT}/venv/bin/python" -c "import sys; from clipz.gui import launch_desktop_app; raise SystemExit(launch_desktop_app(sys.argv[1:]))" "$@"
+EOF
+    cat > "${BIN_DIR}/clipz-hook" << 'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+exec "${HOME}/.local/bin/clipz" hook "$@"
+EOF
+    chmod 755 "${BIN_DIR}/clipz" "${BIN_DIR}/clipz-app" "${BIN_DIR}/clipz-hook"
+else
+    install -m 755 "${SCRIPT_DIR}/bin/clipz" "${BIN_DIR}/clipz"
+    install -m 755 "${SCRIPT_DIR}/bin/clipz-app" "${BIN_DIR}/clipz-app"
+    install -m 755 "${SCRIPT_DIR}/bin/clipz-hook" "${BIN_DIR}/clipz-hook"
+fi
 
 sed "s|@BIN_DIR@|${BIN_DIR}|g" "${SCRIPT_DIR}/systemd/clipz.service" > "${SYSTEMD_DIR}/clipz.service"
 sed "s|@BIN_DIR@|${BIN_DIR}|g" "${SCRIPT_DIR}/share/clipz.desktop" > "${DESKTOP_DIR}/clipz.desktop"

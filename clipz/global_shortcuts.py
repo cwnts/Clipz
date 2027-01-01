@@ -3,7 +3,9 @@
 Qt shortcuts only fire while a Clipz window has focus. Games have focus while you play, so the
 hotkeys must be registered with the desktop itself. On KDE Plasma the portal registers actions
 but leaves every key unassigned, so Clipz talks to KGlobalAccel directly and assigns the keys.
-Other desktops (GNOME, Hyprland, ...) go through the portal, which needs python-dbus + PyGObject.
+Other desktops (GNOME, Hyprland, COSMIC, Sway, ...) go through the XDG portal over Clipz's own
+pure-Python DBus wire client (clipz.dbus_wire) — zero python-dbus or PyGObject packages needed,
+including inside the Linux AppImage.
 """
 
 from __future__ import annotations
@@ -536,7 +538,7 @@ class MacHotkeyBackend(QtCore.QObject):
 
 
 # --------------------------------------------------------------------------------------------------
-# Everything else: XDG desktop portal (python-dbus + GLib on a worker thread)
+# Everything else: XDG desktop portal over pure-Python DBus wire protocol (zero external packages)
 # --------------------------------------------------------------------------------------------------
 
 _PORTAL_SERVICE = "org.freedesktop.portal.Desktop"
@@ -547,7 +549,7 @@ _SESSION_INTERFACE = "org.freedesktop.portal.Session"
 
 
 class GlobalShortcutsPortal(QtCore.QObject):
-    """Registers global shortcuts with the desktop portal, including while games are focused."""
+    """Registers global shortcuts with the XDG desktop portal using Clipz's zero-dep DBus wire client."""
 
     activated = QtCore.pyqtSignal(str)
     registered = QtCore.pyqtSignal()
@@ -555,12 +557,8 @@ class GlobalShortcutsPortal(QtCore.QObject):
 
     def __init__(self, parent: QtCore.QObject | None = None) -> None:
         super().__init__(parent)
-        self._dbus: Any = None
-        self._glib: Any = None
         self._bus: Any = None
-        self._portal: Any = None
-        self._loop: Any = None
-        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
         self._session_handle = ""
         self._pending_requests: dict[str, Callable[[int, dict[str, Any]], None]] = {}
         self._shortcuts: dict[str, dict[str, str]] = {}
@@ -570,103 +568,100 @@ class GlobalShortcutsPortal(QtCore.QObject):
         if not shortcuts:
             raise ValueError("At least one global shortcut must be configured.")
         self._ensure_bus()
-        self._shortcuts = shortcuts
-        self._generation += 1
-        generation = self._generation
-        token = f"clipz_{uuid.uuid4().hex}"
-        self._glib.idle_add(self._close_session_in_loop)
-        self._glib.idle_add(self._create_session, token, generation)
+        with self._lock:
+            self._shortcuts = dict(shortcuts)
+            self._generation += 1
+            generation = self._generation
+        self._close_current_session()
+        token = f"clipz_{uuid.uuid4().hex[:16]}"
+        threading.Thread(
+            target=self._create_session_async,
+            args=(token, generation),
+            name="clipz-portal-register",
+            daemon=True,
+        ).start()
 
     def close_session(self) -> None:
-        self._generation += 1
-        if self._glib is not None and self._loop is not None:
-            self._glib.idle_add(self._close_session_in_loop)
+        with self._lock:
+            self._generation += 1
+        self._close_current_session()
 
     def shutdown(self) -> None:
         self.close_session()
-        if self._glib is None or self._loop is None:
-            return
-        self._glib.idle_add(self._stop_loop)
-        if self._thread is not None:
-            self._thread.join(timeout=2)
+        bus, self._bus = self._bus, None
+        if bus is not None:
+            bus.close()
 
     def _ensure_bus(self) -> None:
-        if self._thread is not None:
+        if self._bus is not None:
             return
-        try:
-            import dbus
-            from dbus.mainloop.glib import DBusGMainLoop, threads_init
-            from gi.repository import GLib
-        except ImportError as exc:
-            raise RuntimeError(
-                "On this desktop the AppImage can't take hotkeys while you play. In the keyboard settings of your desktop, "
-                "bind a key to the AppImage followed by the word save."
-                if os.environ.get("APPIMAGE")
-                else "Hotkeys in games need the packages python-dbus and python-gobject on this desktop."
-            ) from exc
+        from .dbus_wire import DBusError, SessionBus
 
-        threads_init()
-        DBusGMainLoop(set_as_default=True)
         try:
-            bus = dbus.SessionBus()
-            portal = dbus.Interface(
-                bus.get_object(_PORTAL_SERVICE, _PORTAL_PATH),
-                _PORTAL_INTERFACE,
+            bus = SessionBus(timeout=3.0)
+            bus.add_signal_handler(
+                self._on_dbus_signal,
+                f"type='signal',sender='{_PORTAL_SERVICE}',interface='{_REQUEST_INTERFACE}',member='Response'",
             )
-        except dbus.DBusException as exc:
+            bus.add_signal_handler(
+                self._on_dbus_signal,
+                f"type='signal',sender='{_PORTAL_SERVICE}',interface='{_PORTAL_INTERFACE}',member='Activated'",
+            )
+        except (DBusError, OSError) as exc:
             raise RuntimeError(f"This desktop offers no system-wide hotkeys: {exc}") from exc
-
-        self._dbus = dbus
-        self._glib = GLib
         self._bus = bus
-        self._portal = portal
-        self._loop = GLib.MainLoop()
-        bus.add_signal_receiver(
-            self._on_portal_response,
-            signal_name="Response",
-            dbus_interface=_REQUEST_INTERFACE,
-            path_keyword="path",
-        )
-        bus.add_signal_receiver(
-            self._on_activated,
-            signal_name="Activated",
-            dbus_interface=_PORTAL_INTERFACE,
-            path=_PORTAL_PATH,
-        )
-        self._thread = threading.Thread(target=self._loop.run, name="clipz-global-shortcuts", daemon=True)
-        self._thread.start()
 
-    def _create_session(self, token: str, generation: int) -> bool:
-        if generation != self._generation:
-            return False
-        options = self._dbus.Dictionary(
-            {
-                "handle_token": f"{token}_request",
-                "session_handle_token": f"{token}_session",
-            },
-            signature="sv",
-        )
+    def _expected_request_path(self, handle_token: str) -> str:
+        from .dbus_wire import sender_token
+
+        return f"/org/freedesktop/portal/desktop/request/{sender_token(self._bus.unique_name)}/{handle_token}"
+
+    def _on_dbus_signal(self, msg: Any) -> None:
+        if msg.interface == _REQUEST_INTERFACE and msg.member == "Response":
+            with self._lock:
+                callback = self._pending_requests.pop(msg.path, None)
+            if callback is not None:
+                code = int(msg.args[0]) if msg.args else 2
+                results = msg.args[1] if len(msg.args) > 1 and isinstance(msg.args[1], dict) else {}
+                callback(code, results)
+        elif msg.interface == _PORTAL_INTERFACE and msg.member == "Activated" and len(msg.args) >= 2:
+            if str(msg.args[0]) == self._session_handle:
+                self.activated.emit(str(msg.args[1]))
+
+    def _create_session_async(self, token: str, generation: int) -> None:
+        from .dbus_wire import DBusError, Variant
+
+        with self._lock:
+            if generation != self._generation or self._bus is None:
+                return
+            req_token = f"{token}_request"
+            expected_path = self._expected_request_path(req_token)
+            handler = lambda response, results: self._on_session_created(response, results, generation)
+            self._pending_requests[expected_path] = handler
+
+        options = {
+            "handle_token": Variant("s", req_token),
+            "session_handle_token": Variant("s", f"{token}_session"),
+        }
         try:
-            request_path = str(self._portal.CreateSession(options))
-        except (self._dbus.DBusException, TypeError, ValueError) as exc:
+            reply = self._bus.call(
+                _PORTAL_SERVICE,
+                _PORTAL_PATH,
+                _PORTAL_INTERFACE,
+                "CreateSession",
+                "a{sv}",
+                [options],
+                timeout=5.0,
+            )
+            actual_path = str(reply[0]) if reply else expected_path
+            if actual_path != expected_path:
+                with self._lock:
+                    if expected_path in self._pending_requests:
+                        self._pending_requests[actual_path] = handler
+        except (DBusError, OSError, AttributeError, TypeError, ValueError) as exc:
+            with self._lock:
+                self._pending_requests.pop(expected_path, None)
             self.failed.emit(f"The desktop did not open a session for hotkeys: {exc}")
-            return False
-        self._pending_requests[request_path] = (
-            lambda response, results: self._on_session_created(response, results, generation)
-        )
-        return False
-
-    def _on_portal_response(
-        self,
-        response: int,
-        results: dict[str, Any],
-        path: str | None = None,
-    ) -> None:
-        if path is None:
-            return
-        callback = self._pending_requests.pop(str(path), None)
-        if callback is not None:
-            callback(int(response), results)
 
     def _on_session_created(
         self,
@@ -674,10 +669,15 @@ class GlobalShortcutsPortal(QtCore.QObject):
         results: dict[str, Any],
         generation: int,
     ) -> None:
-        if generation != self._generation:
+        with self._lock:
+            stale = generation != self._generation
+            shortcuts_map = dict(self._shortcuts)
+        if stale:
             stale_handle = results.get("session_handle")
             if stale_handle:
-                self._close_portal_session(str(stale_handle))
+                threading.Thread(
+                    target=self._close_portal_session, args=(str(stale_handle),), daemon=True
+                ).start()
             return
         if response != 0:
             self.failed.emit("The desktop declined system-wide hotkeys for Clipz.")
@@ -687,48 +687,61 @@ class GlobalShortcutsPortal(QtCore.QObject):
             self.failed.emit("The desktop did not open a session for hotkeys.")
             return
         self._session_handle = str(session_handle)
+        threading.Thread(
+            target=self._bind_shortcuts_async,
+            args=(self._session_handle, shortcuts_map, generation),
+            name="clipz-portal-bind",
+            daemon=True,
+        ).start()
 
-        shortcuts = self._dbus.Array(
-            [
-                self._dbus.Struct(
-                    (
-                        shortcut_id,
-                        self._dbus.Dictionary(
-                            {
-                                "description": details["description"],
-                                "preferred_trigger": details["preferred_trigger"],
-                            },
-                            signature="sv",
-                        ),
-                    ),
-                    signature="sa{sv}",
-                )
-                for shortcut_id, details in self._shortcuts.items()
-            ],
-            signature="(sa{sv})",
-        )
-        options = self._dbus.Dictionary(
-            {"handle_token": f"clipz_{uuid.uuid4().hex}_bind"},
-            signature="sv",
-        )
-        try:
-            request_path = str(
-                self._portal.BindShortcuts(
-                    self._dbus.ObjectPath(self._session_handle),
-                    shortcuts,
-                    "",
-                    options,
-                )
-            )
-        except (self._dbus.DBusException, TypeError, ValueError) as exc:
-            self.failed.emit(f"The hotkeys could not be registered: {exc}")
+    def _bind_shortcuts_async(
+        self,
+        session_handle: str,
+        shortcuts_map: dict[str, dict[str, str]],
+        generation: int,
+    ) -> None:
+        from .dbus_wire import DBusError, ObjectPath, Variant
+
+        if self._bus is None:
             return
-        self._pending_requests[request_path] = (
-            lambda bind_response, _bind_results: self._on_shortcuts_bound(
-                bind_response,
-                generation,
+        bind_token = f"clipz_{uuid.uuid4().hex[:16]}_bind"
+        expected_bind_path = self._expected_request_path(bind_token)
+        bind_handler = lambda bind_response, _bind_results: self._on_shortcuts_bound(bind_response, generation)
+        with self._lock:
+            if generation != self._generation:
+                return
+            self._pending_requests[expected_bind_path] = bind_handler
+
+        shortcuts = [
+            (
+                shortcut_id,
+                {
+                    "description": Variant("s", details["description"]),
+                    "preferred_trigger": Variant("s", details["preferred_trigger"]),
+                },
             )
-        )
+            for shortcut_id, details in shortcuts_map.items()
+        ]
+        options = {"handle_token": Variant("s", bind_token)}
+        try:
+            reply = self._bus.call(
+                _PORTAL_SERVICE,
+                _PORTAL_PATH,
+                _PORTAL_INTERFACE,
+                "BindShortcuts",
+                "oa(sa{sv})sa{sv}",
+                [ObjectPath(session_handle), shortcuts, "", options],
+                timeout=10.0,
+            )
+            actual_bind_path = str(reply[0]) if reply else expected_bind_path
+            if actual_bind_path != expected_bind_path:
+                with self._lock:
+                    if expected_bind_path in self._pending_requests:
+                        self._pending_requests[actual_bind_path] = bind_handler
+        except (DBusError, OSError, AttributeError, TypeError, ValueError) as exc:
+            with self._lock:
+                self._pending_requests.pop(expected_bind_path, None)
+            self.failed.emit(f"The hotkeys could not be registered: {exc}")
 
     def _on_shortcuts_bound(self, response: int, generation: int) -> None:
         if generation != self._generation:
@@ -740,38 +753,23 @@ class GlobalShortcutsPortal(QtCore.QObject):
         else:
             self.failed.emit(f"The hotkeys could not be registered (portal response {response}).")
 
-    def _on_activated(
-        self,
-        session_handle: Any,
-        shortcut_id: str,
-        _timestamp: int,
-        _options: dict[str, Any],
-    ) -> None:
-        if str(session_handle) == self._session_handle:
-            self.activated.emit(shortcut_id)
-
-    def _close_session_in_loop(self) -> bool:
-        session_handle = self._session_handle
-        self._session_handle = ""
-        if not session_handle:
-            return False
-        self._close_portal_session(session_handle)
-        return False
+    def _close_current_session(self) -> None:
+        with self._lock:
+            session_handle = self._session_handle
+            self._session_handle = ""
+        if session_handle:
+            self._close_portal_session(session_handle)
 
     def _close_portal_session(self, session_handle: str) -> None:
-        try:
-            session = self._dbus.Interface(
-                self._bus.get_object(_PORTAL_SERVICE, session_handle),
-                _SESSION_INTERFACE,
-            )
-            session.Close()
-        except self._dbus.DBusException as exc:
-            self.failed.emit(f"The hotkey session could not be closed: {exc}")
+        from .dbus_wire import DBusError
 
-    def _stop_loop(self) -> bool:
-        self._close_session_in_loop()
-        self._loop.quit()
-        return False
+        bus = self._bus
+        if bus is None:
+            return
+        try:
+            bus.call(_PORTAL_SERVICE, session_handle, _SESSION_INTERFACE, "Close", timeout=2.0)
+        except (DBusError, OSError):
+            pass
 
 
 # --------------------------------------------------------------------------------------------------

@@ -88,10 +88,14 @@ def setup_logging() -> Path | None:
 
 
 def _tool_folders() -> list[Path]:
-    """Where a packaged Clipz keeps ffmpeg and its other helper programs."""
+    """Where a packaged or self-contained Clipz keeps ffmpeg and its other helper programs."""
     roots = [install_dir()]
     if IS_MACOS and is_frozen():
         roots += [resource_dir(), install_dir().parent / "Resources"]
+    if IS_LINUX and not is_frozen():
+        local_bundle = Path.home() / ".local" / "lib" / "clipz"
+        if local_bundle.is_dir():
+            roots.append(local_bundle)
     return [root / name for root in roots for name in ("bin", "ffmpeg", "ffmpeg/bin")]
 
 
@@ -107,9 +111,76 @@ def setup_bundled_tools() -> None:
         if (folder / ("ffmpeg.exe" if IS_WINDOWS else "ffmpeg")).is_file():
             if str(folder) not in path:
                 path.insert(0, str(folder))
+            if IS_LINUX:
+                lib_dir = folder.parent / "lib"
+                if lib_dir.is_dir():
+                    ld_known = [p for p in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
+                    if str(lib_dir) not in ld_known:
+                        os.environ["LD_LIBRARY_PATH"] = os.pathsep.join([str(lib_dir), *ld_known])
             break
     if path != known:
         os.environ["PATH"] = os.pathsep.join(path)
+
+
+_gpu_cache: tuple[float, dict[str, Any]] = (0.0, {})
+
+
+def gpu_summary(*, max_age_sec: float = 5.0) -> dict[str, Any]:
+    """Lightweight, cached GPU utilization & encoder telemetry (never blocks gameplay)."""
+    global _gpu_cache
+    import time
+
+    now = time.monotonic()
+    if _gpu_cache[1] and (now - _gpu_cache[0]) < max_age_sec:
+        return dict(_gpu_cache[1])
+
+    info: dict[str, Any] = {}
+    if IS_LINUX:
+        # Zero-subprocess sysfs path for AMD / Intel GPUs
+        try:
+            for card in sorted(Path("/sys/class/drm").glob("card[0-9]")):
+                busy = card / "device" / "gpu_busy_percent"
+                if busy.is_file():
+                    info["gpu_percent"] = int(busy.read_text(encoding="utf-8").strip())
+                    used = card / "device" / "mem_info_vram_used"
+                    total = card / "device" / "mem_info_vram_total"
+                    if used.is_file() and total.is_file():
+                        info["vram_used_mb"] = int(used.read_text(encoding="utf-8").strip()) // (1024 * 1024)
+                        info["vram_total_mb"] = int(total.read_text(encoding="utf-8").strip()) // (1024 * 1024)
+                    break
+        except (OSError, ValueError):
+            pass
+
+    if not info and shutil.which("nvidia-smi"):
+        try:
+            res = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,utilization.gpu,utilization.encoder,memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+                **no_window_kwargs(),
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                parts = [p.strip() for p in res.stdout.splitlines()[0].split(",")]
+                if len(parts) >= 5:
+                    info = {
+                        "name": parts[0],
+                        "gpu_percent": int(parts[1]) if parts[1].isdigit() else 0,
+                        "encoder_percent": int(parts[2]) if parts[2].isdigit() else 0,
+                        "vram_used_mb": int(parts[3]) if parts[3].isdigit() else 0,
+                        "vram_total_mb": int(parts[4]) if parts[4].isdigit() else 0,
+                    }
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+
+    _gpu_cache = (now, info)
+    return dict(info)
 
 
 def ffmpeg_install_hint() -> str:

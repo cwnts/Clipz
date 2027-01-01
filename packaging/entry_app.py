@@ -2,6 +2,11 @@
 
 import sys
 
+if "--capture-helper" in sys.argv[1:]:
+    from clipz.qt_capture import run_capture_helper
+
+    sys.exit(run_capture_helper(sys.argv[1:]))
+
 from clipz.gui import launch_desktop_app
 
 if __name__ == "__main__":
