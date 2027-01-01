@@ -11,17 +11,19 @@ from .media import HAS_MULTIMEDIA, QAudioOutput, QMediaPlayer, QVideoSink
 
 
 class PreviewPlayer(QtCore.QObject):
-    """Plays one clip at a time into `frame` signals, at most 30 pictures a second to stay light."""
+    """Plays one clip at a time into `frame` signals, at most 24 pictures a second and no larger than `max_size`."""
 
     frame = QtCore.pyqtSignal(QtGui.QImage)
     finished = QtCore.pyqtSignal()
     position_changed = QtCore.pyqtSignal(float)
     playing_changed = QtCore.pyqtSignal(bool)
 
-    _MIN_INTERVAL = 1 / 32
+    _MIN_INTERVAL = 1 / 24
 
-    def __init__(self, parent: QtCore.QObject | None = None) -> None:
+    def __init__(self, parent: QtCore.QObject | None = None, max_size: tuple[int, int] | None = (640, 360)) -> None:
+        """`max_size` is how large the pictures are at most, or None for the clip's own size."""
         super().__init__(parent)
+        self.max_size = max_size
         self._player: Any = None
         self._sink: Any = None
         self._audio: Any = None
@@ -117,5 +119,16 @@ class PreviewPlayer(QtCore.QObject):
             return
         image = frame.toImage()
         if not image.isNull():
-            self._last_frame = now
-            self.frame.emit(image)
+            # Counted from when this picture was due, or a clip of 30 pictures a second would only show every other one.
+            self._last_frame = max(self._last_frame + self._MIN_INTERVAL, now - self._MIN_INTERVAL)
+            self.frame.emit(self._fitted(image))
+
+    def _fitted(self, image: QtGui.QImage) -> QtGui.QImage:
+        """Shrink once here, so that painting never has to scale a whole 4K picture."""
+        if self.max_size is None or (image.width() <= self.max_size[0] and image.height() <= self.max_size[1]):
+            return image
+        keep, mode = QtCore.Qt.AspectRatioMode.KeepAspectRatio, QtCore.Qt.TransformationMode
+        size = image.size().scaled(QtCore.QSize(*self.max_size), keep)
+        if image.width() > 2 * size.width():  # dropping pixels first is much cheaper and can't be seen afterwards
+            image = image.scaled(size * 2, keep, mode.FastTransformation)
+        return image.scaled(size, QtCore.Qt.AspectRatioMode.IgnoreAspectRatio, mode.SmoothTransformation)

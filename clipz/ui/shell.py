@@ -10,8 +10,8 @@ from ..theme import PALETTE
 from . import fonts, icons, motion
 from .gameart import GameArt
 from .marks import key_text, key_width, paint_key
-from .status import Status, format_bytes, format_duration
-from .widgets import StatusDot, repolish, separator
+from .status import Status, describe_eco, format_bytes, format_duration
+from .widgets import StatusDot, ToggleSwitch, repolish, separator
 
 Qt = QtCore.Qt
 
@@ -47,34 +47,69 @@ class _Quiet(QtWidgets.QAbstractButton):
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)  # repaints on enter and leave
 
 
-class RailItem(_Quiet):
+class _RailButton(_Quiet):
+    """A place on a rail. The pointer fades its background in, and a pill on the left edge marks where you are."""
+
+    def __init__(self, parent: QtWidgets.QWidget) -> None:
+        super().__init__(parent)
+        self.setCheckable(True)
+        self._over = 0.0  # 0 the pointer is elsewhere, 1 it is here
+        self._fading: QtCore.QVariantAnimation | None = None
+
+    def _fade(self, target: float) -> None:
+        if self._fading is not None:
+            self._fading.stop()
+            self._fading.deleteLater()
+
+        def step(value: float) -> None:
+            self._over = float(value)
+            self.update()
+
+        self._fading = motion.animate(self, self._over, target, 130, step)
+
+    def enterEvent(self, event: QtGui.QEnterEvent) -> None:  # noqa: N802
+        super().enterEvent(event)
+        self._fade(1.0)
+
+    def leaveEvent(self, event: QtCore.QEvent) -> None:  # noqa: N802
+        super().leaveEvent(event)
+        self._fade(0.0)
+
+    def _paint_ground(self, painter: QtGui.QPainter) -> None:
+        painter.setPen(Qt.PenStyle.NoPen)
+        on = self.isChecked()
+        ground = QtGui.QColor(PALETTE["bg_elevated"])
+        ground.setAlphaF(1.0 if on else 0.6 * self._over)
+        painter.setBrush(ground)
+        painter.drawRoundedRect(QtCore.QRectF(self.rect()).adjusted(5, 0, 0, 0), 11, 11)
+        if on:
+            painter.setBrush(QtGui.QColor(PALETTE["text_primary"]))
+            painter.drawRoundedRect(QtCore.QRectF(0, self.height() / 2 - 13, 3, 26), 1.5, 1.5)
+        if self.hasFocus():
+            _ring(painter, QtCore.QRectF(self.rect()).adjusted(5, 0, 0, 0), 10)
+
+
+class RailItem(_RailButton):
     """A place in Clipz: an icon with its name below."""
 
     def __init__(self, glyph: str, label: str, parent: QtWidgets.QWidget) -> None:
         super().__init__(parent)
         self._glyph = glyph
         self.setText(label)
-        self.setCheckable(True)
         self.setAccessibleName(label)
         self.setFixedSize(RAIL - 12, 56)
 
     def paintEvent(self, _event: QtGui.QPaintEvent) -> None:  # noqa: N802
         painter = _begin(self)
-        area = QtCore.QRectF(self.rect())
-        if self.isChecked() or self.underMouse():
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QtGui.QColor(PALETTE["bg_elevated" if self.isChecked() else "bg_surface"]))
-            painter.drawRoundedRect(area, 12, 12)
+        self._paint_ground(painter)
         colour = PALETTE["text_primary" if self.isChecked() or self.underMouse() else "text_secondary"]
-        painter.drawPixmap((self.width() - 22) // 2, 9, icons.pixmap(self._glyph, colour, 22))
+        painter.drawPixmap((self.width() + 5 - 22) // 2, 9, icons.pixmap(self._glyph, colour, 22))
         painter.setFont(fonts.text(12, 500))
         painter.setPen(QtGui.QColor(colour))
-        painter.drawText(QtCore.QRect(0, 33, self.width(), 17), _CENTER, self.text())
-        if self.hasFocus():
-            _ring(painter, area, 11)
+        painter.drawText(QtCore.QRect(5, 33, self.width() - 5, 17), _CENTER, self.text())
 
 
-class GameTile(_Quiet):
+class GameTile(_RailButton):
     """One of your games, by its icon."""
 
     _ICON = 42
@@ -83,21 +118,15 @@ class GameTile(_Quiet):
         super().__init__(parent)
         self.name = name
         self._games = games
-        self.setCheckable(True)
         self.setAccessibleName(name)
-        self.setFixedSize(54, 52)
+        self.setFixedSize(RAIL - 12, 52)
 
     def paintEvent(self, _event: QtGui.QPaintEvent) -> None:  # noqa: N802
         painter = _begin(self)
-        spot = QtCore.QPoint((self.width() - self._ICON) // 2, (self.height() - self._ICON) // 2)
-        painter.setOpacity(1.0 if self.isChecked() or self.underMouse() or self.hasFocus() else 0.78)
+        self._paint_ground(painter)
+        spot = QtCore.QPoint((self.width() + 5 - self._ICON) // 2, (self.height() - self._ICON) // 2)
+        painter.setOpacity(1.0 if self.isChecked() or self.hasFocus() else 0.78 + 0.22 * self._over)
         painter.drawPixmap(spot, self._games.icon(self.name, self._ICON, self.devicePixelRatioF()))
-        painter.setOpacity(1.0)
-        if self.isChecked() or self.hasFocus():
-            ring = QtCore.QRectF(QtCore.QPointF(spot), QtCore.QSizeF(self._ICON, self._ICON)).adjusted(-4, -4, 4, 4)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QtGui.QPen(QtGui.QColor("#ffffff"), 2))
-            painter.drawRoundedRect(ring, 13, 13)
 
 
 class _Mark(_Quiet):
@@ -133,11 +162,16 @@ class Rail(QtWidgets.QWidget):
         self.items: dict[str, RailItem] = {}
         for key, glyph, label in (("home", "home", "Home"), ("clips", "clips", "Clips"), ("favorites", "star", "Favorites")):
             item = RailItem(glyph, label, self)
+            item.setToolTip(label)
             item.clicked.connect(lambda _checked=False, k=key: self.place_requested.emit(k))
             self.items[key] = item
         self.settings = RailItem("gear", "Settings", self)
         self.settings.clicked.connect(self.settings_requested)
         games.changed.connect(lambda: [tile.update() for tile in self._tiles])
+
+    def set_settings_key(self, sequence: str) -> None:
+        key = key_text(sequence)
+        self.settings.setToolTip(f"Settings ({key})" if key else "Settings")
 
     def set_games(self, games: list[tuple[str, int]]) -> None:
         if [name for name, _count in games] != [tile.name for tile in self._tiles]:
@@ -307,7 +341,7 @@ class SearchBox(QtWidgets.QLineEdit):
         self.setProperty("search", "true")
         self.setPlaceholderText("Search clips")
         self.setAccessibleName("Search clips")
-        self.setToolTip("Plays, games, days and tags")
+        self.setToolTip(f"Plays, games, days and tags, or unwatched, gold and favorites. {key_text('Ctrl+K')} finds everything else.")
         self.addAction(icons.icon("search", PALETTE["text_secondary"], 16), QtWidgets.QLineEdit.ActionPosition.LeadingPosition)
         self.setClearButtonEnabled(True)
         self.setFixedHeight(36)
@@ -406,6 +440,12 @@ class RecorderStrip(QtWidgets.QWidget):
         self.search.setFocus(Qt.FocusReason.ShortcutFocusReason)
         self.search.selectAll()
 
+    def search_for(self, text: str) -> None:
+        """Search for something that was chosen instead of typed."""
+        self.search.setText(text)
+        self._typing.stop()
+        self.search_changed.emit(text.strip())
+
     def close_search(self) -> None:
         """Empty the field and give the keyboard back to the page."""
         had_text = bool(self.search.text())
@@ -486,7 +526,8 @@ class _StatusRow(QtWidgets.QWidget):
         self.detail.setFixedWidth(250)
         words.addWidget(self.headline)
         words.addWidget(self.detail)
-        row.addLayout(words, 1)
+        row.addLayout(words)
+        row.addStretch(1)  # the words have a fixed width, so the spare room goes behind them
         self.button = QtWidgets.QPushButton(action)
         self.button.setVisible(bool(action))
         row.addWidget(self.button, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -503,6 +544,7 @@ class StatusPanel(QtWidgets.QFrame):
     """Everything about the recorder in one place, on demand."""
 
     replay_toggled = QtCore.pyqtSignal()
+    eco_toggled = QtCore.pyqtSignal(bool)  # record only while a game runs
     hotkeys_requested = QtCore.pyqtSignal()
     settings_requested = QtCore.pyqtSignal(str)  # section
     screenshot_requested = QtCore.pyqtSignal()
@@ -518,12 +560,17 @@ class StatusPanel(QtWidgets.QFrame):
         column.setContentsMargins(20, 8, 20, 14)
         column.setSpacing(0)
         self.replay = _StatusRow("Replay buffer", "Turn on")
+        self.eco = _StatusRow("Game-only Eco")
+        self.eco_switch = ToggleSwitch()
+        self.eco_switch.setAccessibleName("Game-only Eco")
+        self.eco_switch.clicked.connect(self.eco_toggled)
+        self.eco.layout().addWidget(self.eco_switch, 0, Qt.AlignmentFlag.AlignVCenter)
         self.autoclip = _StatusRow("Auto-clipping", "Settings")
         self.hotkeys = _StatusRow("Hotkeys", "Turn on")
         self.replay.button.clicked.connect(self.replay_toggled)
         self.autoclip.button.clicked.connect(lambda: self._leave(lambda: self.settings_requested.emit("autoclip")))
         self.hotkeys.button.clicked.connect(self.hotkeys_requested)
-        for row in (self.replay, self.autoclip, self.hotkeys):
+        for row in (self.replay, self.eco, self.autoclip, self.hotkeys):
             column.addWidget(row)
             column.addWidget(separator())
 
@@ -543,7 +590,7 @@ class StatusPanel(QtWidgets.QFrame):
 
         links = QtWidgets.QHBoxLayout()
         links.setContentsMargins(16, 0, 0, 0)
-        links.setSpacing(6)
+        links.setSpacing(0)
         for label, signal in (
             ("Take a screenshot", self.screenshot_requested),
             ("Open clips folder", self.folder_requested),
@@ -562,8 +609,14 @@ class StatusPanel(QtWidgets.QFrame):
         self.dismiss()
         then()
 
-    def set_status(self, replay: Status, autoclip: Status, hotkeys: Status, *, running: bool, busy: bool, global_on: bool) -> None:
+    def set_status(
+        self, replay: Status, autoclip: Status, hotkeys: Status, *, running: bool, busy: bool, global_on: bool, eco: bool = False
+    ) -> None:
         self.replay.set_status(replay)
+        self.eco.set_status(describe_eco(eco))
+        if self.eco_switch.isChecked() != eco:  # setting it again would cut its animation short
+            self.eco_switch.setChecked(eco)
+        self.eco_switch.setEnabled(not busy)
         self.autoclip.set_status(autoclip)
         self.hotkeys.set_status(hotkeys)
         self.replay.button.setText("Turn off" if running else "Turn on")
@@ -685,4 +738,6 @@ def fade_in(widget: QtWidgets.QWidget, duration: int = 140) -> None:
         return
     effect = QtWidgets.QGraphicsOpacityEffect(widget)
     widget.setGraphicsEffect(effect)
-    motion.animate(widget, 0.0, 1.0, duration, effect.setOpacity, lambda: widget.setGraphicsEffect(None))
+    animation = motion.animate(widget, 0.0, 1.0, duration, effect.setOpacity, lambda: widget.setGraphicsEffect(None))
+    if animation is not None:  # the next fade deletes this effect, and then nothing may move it any more
+        effect.destroyed.connect(animation.stop)

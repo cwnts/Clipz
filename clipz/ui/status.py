@@ -54,6 +54,15 @@ def format_bytes(num: int | float) -> str:
     return f"{value:.1f} GB"
 
 
+def describe_gpu(status: dict[str, Any] | None) -> str:
+    """The graphics card and whether it is being spared, as far as the recorder tells: "GPU Eco mode, NVIDIA RTX 4070"."""
+    eco = ((status or {}).get("recorder") or {}).get("eco_mode")
+    gpu = (status or {}).get("gpu") or ""
+    if isinstance(gpu, dict):
+        gpu = gpu.get("name") or gpu.get("encoder") or ""
+    return ", ".join(part for part in ("GPU Eco mode" if eco in (True, "eco") else "", str(gpu)) if part)
+
+
 def describe_recorder(status: dict[str, Any] | None, cfg: dict[str, Any], *, starting: bool = False) -> Status:
     """What the replay buffer is doing, for the recorder strip and its status panel."""
     rec = cfg.get("recorder", {})
@@ -67,13 +76,22 @@ def describe_recorder(status: dict[str, Any] | None, cfg: dict[str, Any], *, sta
     if status.get("stale"):
         return "Not responding", "The background recorder stopped answering. Turn it off and on again.", "error"
     if state == "recording":
-        return "Ready", f"Keeping the last {format_span(seconds)}, {rec.get('fps', 60)} frames per second.", "ok"
+        gpu = describe_gpu(status)
+        detail = f"Keeping the last {format_span(seconds)}, {rec.get('fps', 60)} frames per second."
+        return "Ready", f"{detail} {gpu}." if gpu else detail, "ok"
     if state == "waiting_for_game":
         return "Waiting for a game", "Recording starts by itself when you launch one.", "warn"
     if state == "error":
         first = str(recorder.get("error") or "The recorder failed to start").strip().splitlines()
         return "Recorder error", (first[-1] if first else "The recorder failed to start")[:140], "error"
     return "Starting", "Getting the recorder ready.", "warn"
+
+
+def describe_eco(only_gaming: bool) -> Status:
+    """Whether the recorder rests while no game runs."""
+    if only_gaming:
+        return "On", "Nothing is recorded on the desktop, so the graphics card rests until you play.", "ok"
+    return "Off", "Always recording, also on the desktop.", "off"
 
 
 def playing(status: dict[str, Any] | None) -> str:
@@ -131,6 +149,26 @@ def describe_hotkeys(enabled: bool, summary: str, states: dict[str, Any]) -> Sta
     if not active:
         return "None set", "Choose your keys under Hotkeys in Settings.", "off"
     return "Work in games", f"{_count(len(active), 'hotkey')} registered with your system.", "ok"
+
+
+def describe_sound(status: dict[str, Any] | None, cfg: dict[str, Any]) -> Status:
+    """Which sounds end up in a clip."""
+    names = {"default_output": "game sound", "default_input": "your microphone"}
+    tracks = cfg.get("recorder", {}).get("audio_tracks", [])
+    heard = list(dict.fromkeys(names.get(str(track), "another source") for track in tracks))
+    if not heard:
+        return "No sound", "Clips are silent. Turn on a sound under Recording in Settings.", "warn"
+    detail = f"{' and '.join(heard)}{', on separate tracks' if len(heard) > 1 else ' only'}.".capitalize()
+    return ("Recording" if status is not None else "Ready"), detail, "ok" if status is not None else "off"
+
+
+def describe_engine(ffmpeg: str, problem: str) -> Status:
+    """Whether everything that records and edits is there. `problem` is why nothing can be recorded, or ''."""
+    if not ffmpeg:
+        return "Incomplete", "ffmpeg is missing, so clips can't be saved or edited.", "error"
+    if problem:
+        return "Incomplete", problem, "error"
+    return "Complete", "The recorder and the editor have all they need.", "ok"
 
 
 def live_report(status: dict[str, Any] | None, cfg: dict[str, Any], hotkey_lines: list[str]) -> str:

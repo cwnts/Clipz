@@ -237,7 +237,7 @@ class ClipPlayer(QtWidgets.QWidget):
         if self._clip is None:
             return
         if self._video is None:
-            self._video = _Video(self)
+            self._video = _Video(self, max_size=None)
             self._video.frame.connect(self._on_frame)
             self._video.finished.connect(self._on_finished)
             self._video.position_changed.connect(self._on_position)

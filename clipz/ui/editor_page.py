@@ -9,6 +9,7 @@ from typing import Any
 from PyQt6 import QtCore, QtGui, QtWidgets
 
 from .. import catalog, film
+from .. import tools as clipz_tools
 from ..edit import Edit
 from ..theme import PALETTE
 from . import editor_tools as tools
@@ -132,6 +133,34 @@ class _FilmWorker(QtCore.QThread):
             return
 
 
+def find_action(path: Path, duration: float) -> list[float]:
+    """Where the action is in a clip that no game has marked, in seconds. Never empty."""
+    detect = getattr(clipz_tools, "detect_action_moments", None)
+    found = detect(path) if detect else []
+    # Each moment comes with a label: (seconds, "ActionPeak").
+    times = [float(moment[0] if isinstance(moment, (tuple, list)) else moment) for moment in found or []]
+    return times or [clipz_tools.pick_still_time(path, duration, duration * 0.6)]
+
+
+class _ActionWorker(QtCore.QThread):
+    """Looks for the action in the background."""
+
+    found = QtCore.pyqtSignal(str, object)
+
+    def __init__(self, path: str, duration: float, parent: QtCore.QObject) -> None:
+        super().__init__(parent)
+        self._path, self._duration = path, duration
+        self.stopping = threading.Event()
+
+    def run(self) -> None:
+        try:
+            times = find_action(Path(self._path), self._duration)
+        except Exception:  # noqa: BLE001 (an unreadable clip still gets its likeliest place)
+            times = [self._duration * 0.6]
+        if not self.stopping.is_set():
+            self.found.emit(self._path, times)
+
+
 class _ToolRail(QtWidgets.QWidget):
     """The tools, like the rail on the other side of the window. The open one closes with a second click."""
 
@@ -201,8 +230,9 @@ class EditorPage(QtWidgets.QWidget):
         self._tool = "session"
         self._shown_part = -1
         self._fullscreen = False
+        self._covered = False
         self._after_double_click = False
-        self._workers: list[_FilmWorker] = []
+        self._workers: list[_FilmWorker | _ActionWorker] = []
         self._click_timer = QtCore.QTimer(self)
         self._click_timer.setSingleShot(True)
         self._click_timer.timeout.connect(self.toggle_play)
@@ -383,6 +413,7 @@ class EditorPage(QtWidgets.QWidget):
         self.session_panel = tools.SessionPanel(self.desk, art, games)
         self.session_panel.chosen.connect(self.clip_chosen)
         self.cut_panel = tools.CutPanel(self.desk)
+        self.cut_panel.action_wanted.connect(self._find_action)
         self.frame_panel = tools.FramePanel(self.desk)
         self.text_panel = tools.TextPanel(self.desk)
         self.text_panel.place.connect(self._on_seek)
@@ -549,11 +580,16 @@ class EditorPage(QtWidgets.QWidget):
             or any(part.zoom > 1.005 for part in edit.parts)
         )
 
+    def set_covered(self, covered: bool) -> None:
+        """Something lies over the page. The plain video has a surface of its own that would hide it."""
+        self._covered = covered
+        self._sync_screen()
+
     def _sync_screen(self) -> None:
         self.canvas.set_tool(self._tool if self._tool in ("frame", "text") else "")
         if self.screen.currentWidget() is self.notice or self.video is None:
             return
-        wanted = self.canvas if self._needs_canvas() else self.video
+        wanted = self.canvas if self._covered or self._needs_canvas() else self.video
         if self.screen.currentWidget() is not wanted:
             if wanted is self.canvas:
                 self.canvas.set_image(frame_image(self.playback.last_picture()), self.desk.at)
@@ -858,6 +894,7 @@ class EditorPage(QtWidgets.QWidget):
         self.export_panel.set_result("")
         self.sound_panel.set_tracks(tracks)
         self.cut_panel.set_moments(self._moments)
+        self.cut_panel.set_looking(False)
         self.canvas.clear()
         edit = Edit.from_json(str(clip.get("edit") or ""), duration)
         self.timeline.load(edit, self._moments)
@@ -879,14 +916,31 @@ class EditorPage(QtWidgets.QWidget):
         if self._clip is None or not self._loaded_path or self.desk.edit.duration <= 0:
             return
         for worker in self._workers:
-            worker.stopping.set()
+            if isinstance(worker, _FilmWorker):
+                worker.stopping.set()
         worker = _FilmWorker(self._loaded_path, self.desk.edit.duration, int(self._clip.get("audio_tracks") or 0), self)
         worker.strip.connect(self._on_strip)
         worker.waves.connect(self._on_waves)
+        self._start_worker(worker)
+
+    def _start_worker(self, worker: _FilmWorker | _ActionWorker) -> None:
         # Keep a reference until the thread has really finished: destroying a running QThread aborts Qt.
         worker.finished.connect(lambda done=worker: self._workers.remove(done) if done in self._workers else None)
         self._workers.append(worker)
         worker.start(QtCore.QThread.Priority.LowPriority)
+
+    def _find_action(self) -> None:
+        if not self._loaded_path or self.desk.edit.duration <= 0:
+            return
+        self.cut_panel.set_looking(True)
+        worker = _ActionWorker(self._loaded_path, self.desk.edit.duration, self)
+        worker.found.connect(self._on_action)
+        self._start_worker(worker)
+
+    def _on_action(self, path: str, times: list[float]) -> None:
+        if path == self._loaded_path:
+            self.cut_panel.set_looking(False)
+            self.desk.change(lambda edit: edit.keep_only(times, before=4.0, after=2.5))
 
     def _on_strip(self, path: str, strip: str) -> None:
         if path == self._loaded_path:

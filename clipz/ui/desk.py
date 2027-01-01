@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 from PyQt6 import QtCore
 
+from ..catalog import Moment
 from ..edit import MIN_PART, Caption, Edit, Part
 
 _IN_A_ROW = 1.0  # seconds within which moving the same slider counts as one step
@@ -22,6 +23,7 @@ class Desk(QtCore.QObject):
     def __init__(self, parent: QtCore.QObject | None = None) -> None:
         super().__init__(parent)
         self.edit = Edit(0.0)
+        self.moments: list[Moment] = []  # the plays in the recording
         self.at = 0.0  # where the playhead is
         self.text = -1  # the text that is being worked on
         self._past: list[str] = []

@@ -153,7 +153,7 @@ class HoverPreview(QtCore.QObject):
         self._clip: Clip | None = None
         self._frame: QtGui.QImage | None = None
         self._share = 0.0
-        self.player = PreviewPlayer(self)
+        self.player = PreviewPlayer(self, max_size=(512, 288))
         self.player.frame.connect(self._on_frame)
         self.player.finished.connect(self.stop)
         self.player.position_changed.connect(self._on_position)
@@ -226,9 +226,9 @@ class HoverPreview(QtCore.QObject):
 
 def paint_thumbnail(
     painter: QtGui.QPainter, rect: QtCore.QRect, clip: Clip, art: ArtStore, ratio: float, *,
-    moving: tuple[QtGui.QImage, float] | None = None, focused: bool = False, medal: float = 24.0,
+    moving: tuple[QtGui.QImage, float] | None = None, focused: bool = False, hovered: bool = False, medal: float = 24.0,
 ) -> None:  # fmt: skip
-    """The picture, how long the clip is, and the medal it earned."""
+    """The picture, how long the clip is, and the medal it earned. Under the pointer also how good the recording is."""
     area = QtCore.QRectF(rect)
     shape = QtGui.QPainterPath()
     shape.addRoundedRect(area, RADIUS, RADIUS)
@@ -255,14 +255,19 @@ def paint_thumbnail(
     foot = rect.bottom() + 1 - inset
     font = fonts.text(12.5 if rect.width() >= 180 else 12, 500, tabular=True)
     text = "File is missing" if missing else format_duration(float(clip.get("duration_sec") or 0.0))
-    width = QtGui.QFontMetrics(font).horizontalAdvance(text) + 12
-    pill = QtCore.QRectF(rect.right() + 1 - inset - width, foot - 20, width, 20)
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QtGui.QColor(14, 15, 17, 205))
-    painter.drawRoundedRect(pill, 6, 6)
+    quality = catalog.quality(clip) if hovered and not missing else ""
+    metrics = QtGui.QFontMetrics(font)
+    width = metrics.horizontalAdvance(text) + 12
+    pills = [(QtCore.QRectF(rect.right() + 1 - inset - width, foot - 20, width, 20), text)]
+    if quality:
+        pills.append((QtCore.QRectF(rect.left() + inset, rect.top() + inset, metrics.horizontalAdvance(quality) + 12, 20), quality))
     painter.setFont(font)
-    painter.setPen(_WHITE)
-    painter.drawText(pill, _CENTER, text)
+    for pill, words in pills:
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QtGui.QColor(14, 15, 17, 205))
+        painter.drawRoundedRect(pill, 6, 6)
+        painter.setPen(_WHITE)
+        painter.drawText(pill, _CENTER, words)
 
     if not missing and catalog.medal(clip):
         centre = QtCore.QPointF(rect.left() + inset + medal / 2, foot - medal / 2)
@@ -274,6 +279,10 @@ def paint_thumbnail(
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QtGui.QPen(_WHITE, 3))
         painter.drawRoundedRect(area.adjusted(1.5, 1.5, -1.5, -1.5), RADIUS - 1.5, RADIUS - 1.5)
+    elif hovered:
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 90), 1))
+        painter.drawRoundedRect(area.adjusted(0.5, 0.5, -0.5, -0.5), RADIUS - 0.5, RADIUS - 0.5)
 
 
 def paint_title(painter: QtGui.QPainter, x: int, y: int, width: int, clip: Clip, size: float = 15) -> None:
@@ -337,7 +346,7 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
     def tools(self, cell: QtCore.QRect) -> dict[str, QtCore.QRect]:
         picture = self.art_rect(cell)
         more = QtCore.QRect(picture.right() - 35, picture.top() + 7, 29, 29)
-        return {"star": more.translated(-33, 0), "more": more}
+        return {"trim": more.translated(-66, 0), "star": more.translated(-33, 0), "more": more}
 
     def zone(self, cell: QtCore.QRect, spot: QtCore.QPoint) -> str:
         """What is under the pointer: a button's name, "clip", or '' for the gap."""
@@ -366,7 +375,7 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         inside, hot, focused = self._state(option, index)
         rect = self.art_rect(option.rect)
         moving = self.preview.moving(option.widget, int(clip["id"])) if self.preview else None
-        paint_thumbnail(painter, rect, clip, self.art, ratio, moving=moving, focused=focused)
+        paint_thumbnail(painter, rect, clip, self.art, ratio, moving=moving, focused=focused, hovered=inside)
         self._paint_tools(painter, option.rect, clip, inside, hot, over_picture=True)
 
         y = rect.bottom() + 10
@@ -381,6 +390,8 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
         tools = self.tools(cell)
         star = ("star_filled", PALETTE["gold"]) if kept else ("star", "#ffffff")
         if inside:
+            if "trim" in tools:
+                paint_tool(painter, tools["trim"], "scissors", "#ffffff", hot=hot == "trim", over_picture=over_picture)
             paint_tool(painter, tools["star"], *star, hot=hot == "star", over_picture=over_picture)
             paint_tool(painter, tools["more"], "more", "#ffffff", hot=hot == "more", over_picture=over_picture)
         elif kept:
@@ -417,8 +428,8 @@ class CardDelegate(QtWidgets.QStyledItemDelegate):
             zone = self.zone(option.rect, event.pos())
             if zone == "star":
                 words = "Remove from favorites (S)" if clip.get("favorite") else "Add to favorites (S)"
-            elif zone == "more":
-                words = "More actions"
+            else:
+                words = {"trim": "Trim (T)", "more": "More actions"}.get(zone, "")
         QtWidgets.QToolTip.showText(event.globalPos(), words, view)
         return True
 
@@ -461,12 +472,14 @@ class RowDelegate(CardDelegate):
     """A clip as one row of a list: small thumbnail, title and time beside it."""
 
     PAD = 7
+    _ROOMY = 340  # narrower than this, a third button leaves nothing of the title
 
     def __init__(self, art: ArtStore, games: GameArt, preview: HoverPreview | None = None, picture: int = 128) -> None:
         super().__init__(art, games, preview)
         self.card = QtCore.QSize(picture, round(picture * 9 / 16))
         self.when = catalog.clock_of
         self.width = 300
+        self.trims = True  # offers to trim, where there is room for it
 
     def cell(self) -> QtCore.QSize:
         return QtCore.QSize(self.width, self.card.height() + 2 * self.PAD)
@@ -479,7 +492,8 @@ class RowDelegate(CardDelegate):
 
     def tools(self, cell: QtCore.QRect) -> dict[str, QtCore.QRect]:
         more = QtCore.QRect(cell.right() - 36, cell.center().y() - 14, 29, 29)
-        return {"star": more.translated(-31, 0), "more": more}
+        trim = {"trim": more.translated(-62, 0)} if self.trims and cell.width() >= self._ROOMY else {}
+        return {**trim, "star": more.translated(-31, 0), "more": more}
 
     def paint(self, painter: QtGui.QPainter, option: QtWidgets.QStyleOptionViewItem, index: QtCore.QModelIndex) -> None:
         clip = index.data(CLIP_ROLE)
@@ -491,20 +505,20 @@ class RowDelegate(CardDelegate):
         view = option.widget
         current = isinstance(view, ClipView) and view.playing_id == int(clip["id"])
         if inside or current:
-            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setPen(QtGui.QPen(QtGui.QColor(PALETTE["border"]), 1))
             painter.setBrush(QtGui.QColor(PALETTE["bg_elevated" if current else "bg_surface"]))
-            painter.drawRoundedRect(QtCore.QRectF(option.rect), 12, 12)
+            painter.drawRoundedRect(QtCore.QRectF(option.rect).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
         rect = self.art_rect(option.rect)
         moving = self.preview.moving(view, int(clip["id"])) if self.preview else None
         small = rect.width() < 120
         paint_thumbnail(
             painter, rect, clip, self.art, painter.device().devicePixelRatioF(),
-            moving=moving, focused=focused, medal=18 if small else 20,
+            moving=moving, focused=focused, hovered=inside, medal=18 if small else 20,
         )  # fmt: skip
         x = rect.right() + 14
         tools = self.tools(option.rect)
         kept = bool(clip.get("favorite"))
-        right = tools["star"].left() if inside else tools["more"].left() if kept else option.rect.right() - self.PAD
+        right = min(rect.left() for rect in tools.values()) if inside else tools["more"].left() if kept else option.rect.right() - self.PAD
         middle = rect.center().y()
         paint_title(painter, x, middle - 20, right - x - 4, clip, 14 if small else 15)
         painter.setFont(fonts.text(13, 400, tabular=True))
@@ -522,6 +536,7 @@ class ClipView(QtWidgets.QListView):
 
     chosen = QtCore.pyqtSignal(dict)
     starred = QtCore.pyqtSignal(dict)
+    trim_requested = QtCore.pyqtSignal(dict)
     delete_requested = QtCore.pyqtSignal(dict)
     context = QtCore.pyqtSignal(dict, QtCore.QPoint)
     hovered = QtCore.pyqtSignal(dict)
@@ -634,6 +649,8 @@ class ClipView(QtWidgets.QListView):
             return
         if zone == "star":
             self.starred.emit(clip)
+        elif zone == "trim":
+            self.trim_requested.emit(clip)
         elif zone == "more":
             button = self.delegate.tools(self.visualRect(self.model_.index(row)))["more"]
             self.context.emit(clip, self.viewport().mapToGlobal(button.bottomLeft() + QtCore.QPoint(0, 5)))
@@ -678,7 +695,7 @@ class ClipView(QtWidgets.QListView):
             self._use_keyboard(True)
             action = {
                 Qt.Key.Key_Return: self.chosen, Qt.Key.Key_Enter: self.chosen, Qt.Key.Key_Space: self.peeked,
-                Qt.Key.Key_S: self.starred, Qt.Key.Key_Delete: self.delete_requested,
+                Qt.Key.Key_S: self.starred, Qt.Key.Key_T: self.trim_requested, Qt.Key.Key_Delete: self.delete_requested,
             }.get(key)  # fmt: skip
             if action is not None:
                 action.emit(clip)

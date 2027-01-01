@@ -166,13 +166,13 @@ QLabel#errorText {
 
 QFrame#card {
     background-color: $bg_surface;
-    border: none;
+    border: 1px solid $border;
     border-radius: 12px;
 }
 
 QFrame#step {
     background-color: $bg_elevated;
-    border: none;
+    border: 1px solid $border;
     border-radius: 9px;
 }
 
@@ -190,7 +190,7 @@ QFrame#emptyState {
 
 QFrame#inspector {
     background-color: $bg_surface;
-    border: none;
+    border: 1px solid $border;
     border-radius: 12px;
 }
 
@@ -207,6 +207,7 @@ QFrame#videoFrame, QWidget#stage {
 QFrame#footerBar {
     background-color: $bg_elevated;
     border: none;
+    border-top: 1px solid $border;
 }
 
 QFrame#popover {
@@ -431,7 +432,7 @@ QPushButton#segment:focus {
 
 QFrame#segmentBar {
     background-color: $bg_base;
-    border: none;
+    border: 1px solid $border_soft;
     border-radius: 9px;
 }
 
@@ -440,7 +441,7 @@ QFrame#segmentBar {
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QKeySequenceEdit, QPlainTextEdit, QTextEdit {
     background-color: $control;
     color: $text_primary;
-    border: 1px solid $control;
+    border: 1px solid $control_hover;
     border-radius: 9px;
     padding: 7px 10px;
     selection-background-color: #f4f5f7;
@@ -449,6 +450,7 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QKeySequenceEdit, QPlainTextEdit
 
 QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover, QComboBox:hover, QKeySequenceEdit:hover {
     background-color: $control_hover;
+    border: 1px solid $border_strong;
 }
 
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QKeySequenceEdit:focus,
@@ -459,7 +461,7 @@ QPlainTextEdit:focus {
 QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {
     color: #5d616a;
     background-color: #1c1e22;
-    border-color: #1c1e22;
+    border-color: $border_soft;
 }
 
 QLineEdit[search="true"] {
@@ -522,13 +524,13 @@ QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
 }
 
 QComboBox {
-    padding-right: 28px;
+    padding-right: 0; /* Qt already leaves out the width of the drop-down */
 }
 
 QComboBox::drop-down {
     subcontrol-origin: padding;
     subcontrol-position: center right;
-    width: 26px;
+    width: 24px;
     border: none;
 }
 
@@ -605,7 +607,7 @@ QSlider::handle:horizontal:focus {
 
 QListWidget {
     background-color: $bg_base;
-    border: none;
+    border: 1px solid $border_soft;
     border-radius: 9px;
     padding: 4px;
 }
@@ -749,6 +751,25 @@ QMenu::separator {
 
 QMessageBox {
     background-color: $bg_surface;
+}
+
+/* ---------- Command palette ---------- */
+
+QWidget#paletteShade {
+    background-color: rgba(8, 9, 10, 150);
+}
+
+QLineEdit#paletteSearch, QLineEdit#paletteSearch:hover, QLineEdit#paletteSearch:focus {
+    background: transparent;
+    border: none;
+    padding: 4px 2px;
+    font-size: 17px;
+}
+
+QListWidget#paletteList {
+    background: transparent;
+    border: none;
+    padding: 0;
 }
 
 /* ---------- Messages ---------- */

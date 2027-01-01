@@ -8,6 +8,7 @@ import getpass
 import os
 import re
 import signal
+import socket
 import sys
 import traceback
 from pathlib import Path
@@ -25,18 +26,35 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     return args
 
 
-def _choose_audio_backend() -> None:
-    """Keep Qt away from PipeWire when no PipeWire server is running; it then uses PulseAudio, or no sound.
+def _quit_on_signals(app: Any, quit_app: Callable[[], Any]) -> None:
+    """Ctrl+C, `kill` and logging out quit cleanly.
 
-    Qt tries PipeWire as soon as its library is installed. Without a server it starts PipeWire's thread and stops it
-    again at once. Now and then the thread misses that request, and the first sound output never finishes opening.
+    Python runs its signal handlers only between two lines of Python, and Qt's event loop has none while it waits. So
+    the signal also writes to a socket that Qt watches, which wakes the loop up without any polling.
     """
-    if not sysinfo.IS_LINUX or os.environ.get("QT_AUDIO_BACKEND"):
+    from PyQt6 import QtCore
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_args: quit_app())
+    if sysinfo.IS_WINDOWS:  # Qt can't watch this socket there
+        ticker = QtCore.QTimer(app)
+        ticker.timeout.connect(lambda: None)
+        ticker.start(2000)
         return
-    server = os.environ.get("PIPEWIRE_REMOTE") or "pipewire-0"
-    folders = [os.environ.get(name) for name in ("PIPEWIRE_RUNTIME_DIR", "XDG_RUNTIME_DIR")]
-    if not any(folder and Path(folder, server).exists() for folder in folders):
-        os.environ["QT_AUDIO_BACKEND"] = "pulseaudio"
+    reader, writer = socket.socketpair()
+    reader.setblocking(False)
+    writer.setblocking(False)
+    signal.set_wakeup_fd(writer.fileno(), warn_on_full_buffer=False)
+
+    def drain() -> None:
+        try:
+            reader.recv(4096)
+        except BlockingIOError:
+            pass
+
+    watcher = QtCore.QSocketNotifier(reader.fileno(), QtCore.QSocketNotifier.Type.Read, app)
+    watcher.activated.connect(drain)
+    app.signal_sockets = (reader, writer)  # closed sockets would end the watching
 
 
 def launch_desktop_app(argv: list[str] | None = None) -> int:
@@ -45,7 +63,6 @@ def launch_desktop_app(argv: list[str] | None = None) -> int:
     sysinfo.setup_logging()
     sysinfo.setup_console()
     sysinfo.setup_bundled_tools()
-    _choose_audio_backend()
     try:
         from PyQt6 import QtCore, QtGui, QtNetwork, QtWidgets
 
@@ -116,12 +133,7 @@ def launch_desktop_app(argv: list[str] | None = None) -> int:
     if not start_hidden:
         window.show()
 
-    # Ctrl+C / `kill` / logout quit cleanly (Python only sees signals while the event loop ticks).
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_a: window.request_quit())
-    ticker = QtCore.QTimer()
-    ticker.start(500)
-    ticker.timeout.connect(lambda: None)
+    _quit_on_signals(app, window.request_quit)
     app.aboutToQuit.connect(window.hotkeys.shutdown)
     return app.exec()
 
