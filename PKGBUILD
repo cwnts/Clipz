@@ -1,6 +1,6 @@
 # Maintainer: Clipz Local Packaging
 pkgname=clipz
-pkgver=3.0.0
+pkgver=4.0.0
 pkgrel=1
 pkgdesc="Light, local-only game clipping with instant replay and auto-clips"
 arch=('any')
@@ -20,12 +20,10 @@ depends=(
     'libnotify'
 )
 optdepends=(
-    'pipewire: audio spike auto-clipping via pw-record'
+    'pipewire: lowest-overhead audio spike auto-clipping via pw-record'
     'kdotool: active window detection on KDE Plasma Wayland'
-    'xdotool: active window detection on X11'
-    'grim: fallback Wayland screenshots'
-    'python-dbus: system-wide hotkeys on non-KDE desktops (XDG portal)'
-    'python-gobject: system-wide hotkeys on non-KDE desktops (XDG portal)'
+    'xdotool: optional active window detection on X11 (built-in fallback included)'
+    'grim: optional Wayland screenshots (built-in desktop portal fallback included)'
 )
 
 package() {

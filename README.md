@@ -10,21 +10,21 @@ upload and no tracking.
 
 | System | File | What it is |
 |---|---|---|
-| Windows 10 and 11, 64-bit | [Clipz-Setup-3.0.0.exe][win-setup] | Installer |
-| | [Clipz-3.0.0-windows-x64.zip][win-zip] | The same without installing: unpack it and start `Clipz.exe` |
-| macOS 14.4 or newer | [Clipz-3.0.0-macos-apple-silicon.dmg][mac-arm] | For Macs with an M1 or newer |
-| | [Clipz-3.0.0-macos-intel.dmg][mac-intel] | For Macs with an Intel processor |
-| Linux, x86_64 | [Clipz-3.0.0-linux-x86_64.AppImage][linux-appimage] | One file for distributions from 2022 or newer |
-| | [clipz-3.0.0-1-any.pkg.tar.zst][linux-arch] | Package for Arch Linux, CachyOS and their relatives |
+| Windows 10 and 11, 64-bit | [Clipz-Setup-4.0.0.exe][win-setup] | Self-contained installer (includes FFmpeg and WASAPI game audio) |
+| | [Clipz-4.0.0-windows-x64.zip][win-zip] | The same without installing: unpack it and start `Clipz.exe` |
+| macOS 14.4 or newer | [Clipz-4.0.0-macos-apple-silicon.dmg][mac-arm] | For Macs with an M1 or newer |
+| | [Clipz-4.0.0-macos-intel.dmg][mac-intel] | For Macs with an Intel processor |
+| Linux, x86_64 | [Clipz-4.0.0-linux-x86_64.AppImage][linux-appimage] | Self-contained single file for distributions from 2022 or newer |
+| | [clipz-4.0.0-1-any.pkg.tar.zst][linux-arch] | Package for Arch Linux, CachyOS and their relatives |
 
-[win-setup]: https://github.com/cwnts/Clipz/releases/download/v3.0.0/Clipz-Setup-3.0.0.exe
-[win-zip]: https://github.com/cwnts/Clipz/releases/download/v3.0.0/Clipz-3.0.0-windows-x64.zip
-[mac-arm]: https://github.com/cwnts/Clipz/releases/download/v3.0.0/Clipz-3.0.0-macos-apple-silicon.dmg
-[mac-intel]: https://github.com/cwnts/Clipz/releases/download/v3.0.0/Clipz-3.0.0-macos-intel.dmg
-[linux-appimage]: https://github.com/cwnts/Clipz/releases/download/v3.0.0/Clipz-3.0.0-linux-x86_64.AppImage
-[linux-arch]: https://github.com/cwnts/Clipz/releases/download/v3.0.0/clipz-3.0.0-1-any.pkg.tar.zst
+[win-setup]: https://github.com/dillonjohnson729-byte/Clipz/releases/download/v4.0.0/Clipz-Setup-4.0.0.exe
+[win-zip]: https://github.com/dillonjohnson729-byte/Clipz/releases/download/v4.0.0/Clipz-4.0.0-windows-x64.zip
+[mac-arm]: https://github.com/dillonjohnson729-byte/Clipz/releases/download/v4.0.0/Clipz-4.0.0-macos-apple-silicon.dmg
+[mac-intel]: https://github.com/dillonjohnson729-byte/Clipz/releases/download/v4.0.0/Clipz-4.0.0-macos-intel.dmg
+[linux-appimage]: https://github.com/dillonjohnson729-byte/Clipz/releases/download/v4.0.0/Clipz-4.0.0-linux-x86_64.AppImage
+[linux-arch]: https://github.com/dillonjohnson729-byte/Clipz/releases/download/v4.0.0/clipz-4.0.0-1-any.pkg.tar.zst
 
-Checksums are in `SHA256SUMS` on the [release page](https://github.com/cwnts/Clipz/releases/latest).
+Checksums are in `SHA256SUMS` on the [release page](https://github.com/dillonjohnson729-byte/Clipz/releases/latest).
 
 ## First start
 
@@ -33,9 +33,8 @@ Checksums are in `SHA256SUMS` on the [release page](https://github.com/cwnts/Cli
 The installer isn't signed, so Windows SmartScreen may stop it. Choose **More info**, then **Run anyway**. You don't need
 administrator rights.
 
-- **Game sound:** Clipz needs a loopback device to record what you hear. Turn on *Stereo Mix* in the sound settings of
-  Windows, or install virtual-audio-capturer. Clipz looks for them by itself. If yours has another name, for example
-  because your Windows isn't in English, choose it under Settings, Recording. Without one, clips have no game sound.
+- **Game sound:** Clipz records what you hear automatically through Windows WASAPI loopback — no *Stereo Mix* or virtual
+  audio driver is needed. You can also choose a specific loopback device under Settings, Recording.
 - **Microphone:** choose it under Settings, Recording.
 - **Picture:** Clipz records the first screen. Set your game to borderless or windowed mode. If clips come out black,
   change "Screen capture" to "Compatible" under Settings, Recording.
@@ -59,37 +58,42 @@ can't start, Clipz falls back to ffmpeg.
 Make the AppImage executable, then open it:
 
 ```bash
-chmod +x Clipz-3.0.0-linux-x86_64.AppImage
-./Clipz-3.0.0-linux-x86_64.AppImage
+chmod +x Clipz-4.0.0-linux-x86_64.AppImage
+./Clipz-4.0.0-linux-x86_64.AppImage
 ```
 
-**On Wayland you also need [gpu-screen-recorder](https://git.dec05eba.com/gpu-screen-recorder/about/).** Clipz uses it
-whenever it is installed. Without it Clipz records with ffmpeg, and that only works on X11.
+The AppImage brings Python, Qt, FFmpeg, desktop portal hotkeys, notifications and a built-in Wayland screen-capture
+fallback, so no extra packages are required. When [gpu-screen-recorder](https://git.dec05eba.com/gpu-screen-recorder/about/)
+is installed on your system, Clipz automatically uses it for zero-copy GPU recording.
 
-On Arch Linux and CachyOS, use the package. It brings gpu-screen-recorder and everything else:
+On Arch Linux and CachyOS, use the package:
 
 ```bash
-sudo pacman -U clipz-3.0.0-1-any.pkg.tar.zst
+sudo pacman -U clipz-4.0.0-1-any.pkg.tar.zst
 ```
 
 To keep the replay buffer running even without the app, run `systemctl --user enable --now clipz.service`.
 
-## Recording
+## Recording and GPU Eco mode
 
 The replay buffer turns on when Clipz opens. It records 60 frames per second at the resolution of your screen, with game
-sound and microphone on separate tracks. You can change this under Settings, Recording.
+sound and microphone on separate tracks.
 
-**The buffer runs whenever Clipz is open, not only in games.** To pause it on the desktop, turn on "Only record while a game
-is running" in the same place. Only the clips you or Clipz save are kept.
+- **Game-only Eco switch:** open the status panel at the top left (or Settings, Recording) and turn on **Game-only Eco**
+  so the graphics card rests at 0% on the desktop until you launch a game.
+- **GPU Eco mode:** under Settings, Recording, **GPU Eco mode** adapts hardware HEVC/H.264 variable-bitrate encoding so
+  menus and quiet scenes use up to 97% less memory bandwidth while keeping action crystal clear. While a game is in front,
+  the Clipz window automatically pauses background previews and releases preview video memory.
 
-## Your clips
+## Your clips and command palette
 
 The rail on the left has your clips, your favorites and your games. The strip at the top shows what is being recorded and
-the hotkeys for it. Home opens with your last session and its best play. Below are your favorites, your best plays and
-earlier sessions.
+the hotkeys for it. Home opens with your last session, its best play and a **Highlight reel** button that joins the
+session's plays into one video. Below are your favorites, your best plays and earlier sessions.
 
-Clips with three, four, and five or more kills carry a bronze, silver and gold medal. The search (Ctrl+F) finds plays,
-games, days and tags.
+Press **Ctrl+K** anywhere in Clipz to open the **Command palette** and jump straight to any action, game, clip or setting.
+The search (**Ctrl+F**) understands plays, games, days, tags and smart filters such as `unwatched`, `gold`, `favorites`,
+`1080p`, `4k` and `>30s`.
 
 Clips may use 50 GB. When that is full, **Clipz deletes the oldest ones by itself**. Favorites always stay. You can change
 both under Settings, Library.
@@ -109,10 +113,9 @@ both under Settings, Library.
 You can change the keys under Settings, Hotkeys. Clipz has to keep running, but its window can be closed: it stays in the
 tray, or in the menu bar on a Mac.
 
-On Windows, macOS and KDE Plasma this works right away. Other Linux desktops need the packages `python-dbus` and
-`python-gobject`, and a desktop portal that supports global shortcuts. The AppImage can't use those packages. In that case,
-bind the [commands](#commands) of Clipz to keys in the settings of your desktop. With the AppImage, write the path of the
-file instead of `clipz`. For example in Hyprland:
+On Windows, macOS, KDE Plasma and desktops with the XDG Global Shortcuts portal (including inside the Linux AppImage),
+this works right away with no extra packages. On tiling Wayland compositors without a shortcut portal, you can also bind
+the [commands](#commands) of Clipz in your desktop settings. For example in Hyprland:
 
 ```ini
 bind = ALT, F10, exec, clipz save
@@ -177,7 +180,8 @@ processor core.
 It works best with something that only shows up for your own plays, such as the kill line with your name. You can try it on
 your clip before you save it.
 
-Clipz can also follow a log file with rules of your own. On Linux it can clip when your microphone suddenly gets loud.
+Clipz can also follow a log file with rules of your own, and on Windows, macOS and Linux it can clip automatically when
+your microphone hears a sudden burst of excitement above the room's ambient noise.
 
 If nothing is clipped, check that the replay buffer is on. **Diagnostics**, below the settings, shows what Clipz is
 listening to and what is missing.
@@ -207,14 +211,15 @@ If a game covers the overlay, switch the game to borderless or windowed full scr
 
 ![The editor with a part in slow motion and a text](docs/images/editor.png)
 
-- **Cut:** split a clip, remove parts, and give every part its own speed from a quarter to four times. For clips with known
-  kills, one button keeps only the kills and another adds slow motion at the last one.
+- **Cut:** split a clip, remove parts, and give every part its own speed from a quarter to four times. **Smart trim
+  action** analyses audio and visual energy to cut straight to the action in any clip from any game, even manual clips
+  with no game integration.
 - **Frame:** 16:9, vertical 9:16, square or 4:5. Zoom in up to five times, separately for every part, and drag the picture
   to where the action is.
 - **Text:** place it with the mouse, and choose on the timeline when it shows.
 - **Sound:** set game and microphone separately, add music, fade in and out.
-- **Export:** a video, a GIF of up to 30 seconds, or the sound as MP3. You can keep a video under 10, 25 or 50 MB, or make
-  its picture smaller. Any frame can be saved as a PNG.
+- **Export:** hardware-accelerated video export (with automatic software fallback), a GIF of up to 30 seconds, or the
+  sound as MP3. You can keep a video under 10, 25 or 50 MB, or make its picture smaller. Any frame can be saved as a PNG.
 
 If you only shorten a clip, choose between two ways: exact to the frame, or a fast copy without any loss that may begin up to
 a second early.
@@ -248,6 +253,7 @@ clipz bookmark "Nice shot"              # bookmark this moment
 clipz screenshot                        # save a screenshot
 clipz list --favorites                  # list your clips
 clipz trim clip.mp4 --start 5 --end 20  # shorten a clip without loss
+clipz smart-trim clip.mp4               # auto-detect action peaks and trim to them
 clipz compress clip.mp4 --target-mb 10  # make it small enough for Discord
 clipz gif clip.mp4 --start 2 --end 6    # turn a part into a GIF
 clipz audio clip.mp4 --mode mute-mic    # remove your voice
@@ -263,7 +269,7 @@ The command has another name in some downloads:
 
 - **Windows:** `clipz-cli.exe`, next to `Clipz.exe`
 - **macOS:** `/Applications/Clipz.app/Contents/MacOS/clipz-cli`
-- **AppImage:** the file itself, for example `./Clipz-3.0.0-linux-x86_64.AppImage save`
+- **AppImage:** the file itself, for example `./Clipz-4.0.0-linux-x86_64.AppImage save`
 
 ## Files and folders
 
@@ -287,9 +293,9 @@ the browser is at `127.0.0.1:7420`.
 On Linux, from a copy of this repository:
 
 ```bash
-makepkg -si           # Arch package
-./install-clipz.sh    # or into ~/.local, without a package
-bin/clipz-app         # or just start it from here
+makepkg -si                           # Arch package
+./install-clipz.sh --self-contained   # or into ~/.local with its own venv + bundled FFmpeg on any Linux
+bin/clipz-app                         # or just start it from here
 ```
 
 The installer, the disk images and the AppImage need Python 3.14 and the versions in `packaging/requirements.txt`. The
@@ -304,7 +310,8 @@ py -3.14 -m venv .venv
 .venv\Scripts\pyinstaller --noconfirm --clean packaging\clipz.spec
 .venv\Scripts\python packaging\fetch_ffmpeg.py build\ffmpeg
 xcopy /i build\ffmpeg\bin dist\Clipz\ffmpeg
-iscc /DAppVersion=3.0.0 packaging\windows\clipz.iss
+.venv\Scripts\python packaging\windows\build_audio_helper.py dist\Clipz\ffmpeg\clipz-win-audio.exe
+iscc /DAppVersion=4.0.0 packaging\windows\clipz.iss
 ```
 
 macOS, with Python from python.org:
