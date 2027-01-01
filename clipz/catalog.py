@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import operator
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -490,6 +491,48 @@ def _haystack(clip: Clip) -> str:
     return " ".join(parts).lower()
 
 
+_DURATION = re.compile(r"(>=|<=|>|<)(\d+(?:\.\d+)?)([sm])")
+_COMPARE = {">": operator.gt, "<": operator.lt, ">=": operator.ge, "<=": operator.le}
+_VIEWS = {"is:auto": "auto", "highlights": "auto", "is:manual": "manual", "is:edited": "edits"}
+
+
+def _in_view(clip: Clip, view: str) -> bool:
+    if view == "favorites":
+        return bool(clip.get("favorite"))
+    if view == "edits":
+        return bool(edit_label(clip))
+    if view in ("auto", "manual"):
+        return not edit_label(clip) and is_manual(clip) == (view == "manual")
+    return True
+
+
+def _matches(clip: Clip, word: str, haystack: str) -> bool:
+    if match := _DURATION.fullmatch(word):
+        comparison, amount, unit = match.groups()
+        seconds = float(amount) * (60 if unit == "m" else 1)
+        return _COMPARE[comparison](float(clip.get("duration_sec") or 0), seconds)
+    # Bare words can still be part of a game, title or tag.
+    if ":" not in word and word in haystack:
+        return True
+    if word in ("is:fav", "fav", "favorites", "starred"):
+        return bool(clip.get("favorite"))
+    if word in ("is:new", "unwatched"):
+        return not float(clip.get("viewed_at") or 0)
+    if word == "has:medal":
+        return bool(medal(clip))
+    tier = word.removeprefix("medal:")
+    if tier in ("gold", "silver", "bronze"):
+        return medal(clip) == tier
+    if word in _VIEWS:
+        return _in_view(clip, _VIEWS[word])
+    if word in ("4k", "1440p", "1080p", "720p"):
+        height = int(clip.get("height") or 0)
+        lines = min(height, int(clip.get("width") or height))
+        return {"4k": lines >= 2160, "1440p": lines >= 1440,
+                "1080p": 1080 <= lines < 1440, "720p": 0 < lines < 1080}[word]
+    return word in haystack
+
+
 class Library:
     """Every clip, newest first, with the views the interface needs."""
 
@@ -569,17 +612,11 @@ class Library:
         for clip in self.clips:
             if game and game_of(clip) != game:
                 continue
-            if view == "favorites" and not clip.get("favorite"):
-                continue
-            if view == "edits" and not edit_label(clip):
-                continue
-            if view == "manual" and (edit_label(clip) or not is_manual(clip)):
-                continue
-            if view == "auto" and (edit_label(clip) or is_manual(clip)):
+            if not _in_view(clip, view):
                 continue
             if words:
                 haystack = _haystack(clip)
-                if not all(word in haystack for word in words):
+                if not all(_matches(clip, word, haystack) for word in words):
                     continue
             found.append(clip)
         if sort == "oldest":

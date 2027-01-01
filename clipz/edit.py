@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
-from . import sysinfo
+from . import ffbuffer, sysinfo
 from .tools import MediaInfo, probe_media, trim_clip
 
 MIN_PART = 0.1  # seconds; anything shorter can't be grabbed on the timeline
@@ -426,6 +426,7 @@ class Output:
     exact: bool = True  # for a plain trim: begin on this very frame, instead of copying without any loss
     gif_fps: int = 15
     gif_width: int = 480
+    hw_accel: bool = True
 
     def suffix(self) -> str:
         return {"gif": ".gif", "mp3": ".mp3"}.get(self.kind, ".mp4")
@@ -721,8 +722,19 @@ def _export_video(
     if not output.max_mb:
         plan = _plan(source, edit, media, canvas, fps, layers(canvas))
         sound = ["-map", f"[{plan.audio}]", "-c:a", "aac", "-b:a", "192k"] if plan.audio else []
-        _run([*begin, *plan.inputs, "-filter_complex", plan.graph, "-map", f"[{plan.video}]", *_X264, "-crf", "19",
-              *sound, *end], plan.seconds, tell, cancel)  # fmt: skip
+        inputs = [*begin, *plan.inputs, "-filter_complex", plan.graph, "-map", f"[{plan.video}]"]
+        encoder = ffbuffer.choose_video_encoder("auto") if output.hw_accel else "libx264"
+        if encoder != "libx264":
+            kbps = max(2000, round(canvas[0] * canvas[1] * fps * 0.15 / 1000))
+            hardware = ["-c:v", encoder, "-pix_fmt", "yuv420p", "-b:v", f"{kbps}k"]
+            try:
+                _run([*inputs, *hardware, *sound, *end], plan.seconds, tell, cancel)
+                return
+            except (RuntimeError, OSError):
+                # A probe can succeed even when the driver refuses this size or runs out of sessions.
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled
+        _run([*inputs, *_X264, "-crf", "19", *sound, *end], plan.seconds, tell, cancel)
         return
 
     limit = output.max_mb * 1_000_000

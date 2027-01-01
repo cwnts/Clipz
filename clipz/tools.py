@@ -6,6 +6,8 @@ import json
 import math
 import os
 import shutil
+import statistics
+import struct
 import subprocess
 import tempfile
 import threading
@@ -210,6 +212,83 @@ def _sample_frames(filepath: Path, duration: float, count: int = 14) -> list[tup
     size = width * height * 3
     step = duration / count
     return [(i * step, res.stdout[i * size : (i + 1) * size]) for i in range(len(res.stdout) // size)]
+
+
+_ACTION_HZ = 4  # quarter-second bins for both the microphone/game mix and the picture
+
+
+def _audio_surges(filepath: Path, tracks: int) -> list[float]:
+    """Rises in RMS over the preceding two seconds. Keep decoded PCM out of the Python heap."""
+    mix = ["-map", "0:a:0"]
+    if tracks > 1:
+        inputs = "".join(f"[0:a:{i}]" for i in range(tracks))
+        mix = ["-filter_complex", f"{inputs}amix=inputs={tracks}:duration=longest"]
+    cmd, extra = sysinfo.background_command([
+        "ffmpeg", "-v", "error", "-i", str(filepath), *mix, "-ac", "1", "-ar", "8000", "-f", "s16le", "-",
+    ])
+    surges: list[float] = []
+    levels: list[float] = []
+    try:
+        with tempfile.TemporaryFile() as pcm:
+            subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=pcm, stderr=subprocess.DEVNULL, timeout=60, check=True, **extra)
+            pcm.seek(0)
+            while chunk := pcm.read(2 * 8000 // _ACTION_HZ):
+                samples = struct.unpack(f"<{len(chunk) // 2}h", chunk)
+                rms = math.sqrt(sum(s * s for s in samples) / len(samples))
+                level = 20 * math.log10(max(32, rms))
+                floor = statistics.median(levels[-2 * _ACTION_HZ:]) if levels else level
+                surges.append(max(0.0, level - floor - 3.0))
+                levels.append(level)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return surges
+
+
+def detect_action_moments(filepath: Path, max_moments: int = 3) -> list[tuple[float, str]]:
+    """Find separated peaks of action, even with only sound or only a picture."""
+    if max_moments <= 0:
+        return []
+    try:
+        media = probe_media(filepath)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    duration = media.duration_sec
+    if not math.isfinite(duration) or duration <= 0:
+        return []
+    audio = _audio_surges(filepath, media.audio_tracks) if media.audio_tracks else []
+    motion: dict[int, float] = {}
+    previous = b""
+    contrast = 0.0
+    if media.width:
+        for at, frame in _sample_frames(filepath, duration, min(600, math.ceil(duration * _ACTION_HZ))):
+            if not frame:
+                continue
+            spread = statistics.pstdev(frame)
+            if previous:
+                delta = sum(abs(a - b) for a, b in zip(frame, previous)) / len(frame)
+                activity = delta + abs(spread - contrast) * 0.5
+                if activity > 1.0:
+                    motion[round(at * _ACTION_HZ)] = activity
+            previous, contrast = frame, spread
+
+    # Keyframes are sparse. Reward audio peaks within half a second of a visual change.
+    loudest = max(audio, default=0) or 1
+    busiest = max(motion.values(), default=0) or 1
+    scores = {i: 0.45 * value / busiest for i, value in motion.items()}
+    for i, value in enumerate(audio):
+        if value > 0:
+            nearby = max(motion.get(j, 0) for j in range(i - 2, i + 3))
+            scores[i] = 0.55 * value / loudest + 0.45 * nearby / busiest
+    peaks: list[tuple[float, str]] = []
+    for index in sorted(scores, key=scores.get, reverse=True):
+        at = round(index / _ACTION_HZ, 2)
+        if scores[index] < 0.15:
+            break
+        if at < duration and all(abs(at - chosen) >= 4.0 for chosen, _ in peaks):
+            peaks.append((at, "ActionPeak"))
+            if len(peaks) == max_moments:
+                break
+    return sorted(peaks)
 
 
 def _still_score(frame: bytes) -> float:

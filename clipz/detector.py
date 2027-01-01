@@ -6,12 +6,15 @@ by the folder their launcher keeps them in. Only without such a program does the
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -551,9 +554,85 @@ def _detect_kde_window() -> _Window | None:
     return None
 
 
+_X11_LOCK = threading.Lock()
+
+
+@ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+def _ignore_x_error(_display: int, _event: int) -> int:
+    # A window can disappear between reading _NET_ACTIVE_WINDOW and reading its properties.
+    return 0
+
+
+def _detect_x11_ctypes_window() -> _Window | None:
+    """Read EWMH properties directly when xdotool isn't installed."""
+    if not os.environ.get("DISPLAY"):
+        return None
+    try:
+        x = ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")
+        ptr, ulong, integer = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int
+        x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [ctypes.c_char_p], ptr
+        x.XDefaultRootWindow.argtypes, x.XDefaultRootWindow.restype = [ptr], ulong
+        x.XInternAtom.argtypes, x.XInternAtom.restype = [ptr, ctypes.c_char_p, integer], ulong
+        x.XGetWindowProperty.argtypes = [
+            ptr, ulong, ulong, ctypes.c_long, ctypes.c_long, integer, ulong, ctypes.POINTER(ulong),
+            ctypes.POINTER(integer), ctypes.POINTER(ulong), ctypes.POINTER(ulong), ctypes.POINTER(ptr),
+        ]
+        x.XFree.argtypes = [ptr]
+        x.XCloseDisplay.argtypes = [ptr]
+        x.XSetErrorHandler.argtypes, x.XSetErrorHandler.restype = [ptr], ptr
+
+        def atom(name: bytes) -> int:
+            return x.XInternAtom(display, name, 0)
+
+        def read(window: int, name: bytes, bits: int = 8) -> bytes | tuple[int, ...]:
+            kind, fmt, count, after, data = ulong(), integer(), ulong(), ulong(), ptr()
+            status = x.XGetWindowProperty(
+                display, window, atom(name), 0, 4096, 0, 0, ctypes.byref(kind), ctypes.byref(fmt),
+                ctypes.byref(count), ctypes.byref(after), ctypes.byref(data),
+            )
+            try:
+                if status or not data or fmt.value != bits:
+                    return b"" if bits == 8 else ()
+                if bits == 8:
+                    return ctypes.string_at(data, count.value)
+                # Xlib expands 32-bit wire values to native longs on 64-bit hosts.
+                return tuple(ctypes.cast(data, ctypes.POINTER(ulong))[:count.value])
+            finally:
+                if data:
+                    x.XFree(data)
+
+        # Xlib's error handler is process-wide. Serialize these short reads and restore it even on failure.
+        with _X11_LOCK:
+            display = x.XOpenDisplay(None)
+            if not display:
+                return None
+            try:
+                previous = x.XSetErrorHandler(_ignore_x_error)
+                try:
+                    active = read(x.XDefaultRootWindow(display), b"_NET_ACTIVE_WINDOW", 32)
+                    if not active or not active[0]:
+                        return None
+                    window = active[0]
+                    title = read(window, b"_NET_WM_NAME") or read(window, b"WM_NAME")
+                    classes = read(window, b"WM_CLASS").rstrip(b"\0").split(b"\0")
+                    program = classes[-1].decode("utf-8", "replace")
+                    fullscreen = atom(b"_NET_WM_STATE_FULLSCREEN") in read(window, b"_NET_WM_STATE", 32)
+                    if program or title:
+                        return _Window(program, title.rstrip(b"\0").decode("utf-8", "replace"), fullscreen)
+                finally:
+                    x.XSetErrorHandler(previous)
+            finally:
+                x.XCloseDisplay(display)
+    except (OSError, AttributeError, TypeError, ValueError, ctypes.ArgumentError):
+        return None
+    return None
+
+
 def _detect_x11_window() -> _Window | None:
     if not os.environ.get("DISPLAY"):
         return None
+    if not shutil.which("xdotool"):
+        return _detect_x11_ctypes_window()
     title = _run_cmd(["xdotool", "getactivewindow", "getwindowname"])
     wclass = _run_cmd(["xdotool", "getactivewindow", "getwindowclassname"]) or ""
     if title or wclass:

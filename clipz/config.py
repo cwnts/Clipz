@@ -87,8 +87,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "fps": 60,
         "resolution": "0x0",  # 0x0 = native resolution, or e.g. 1920x1080
         "container": "mp4",  # mp4 | mkv
+        "gpu_eco_mode": "auto",  # auto | eco | quality
         "codec": "h264",  # h264 | hevc | av1 | auto
-        "bitrate_mode": "cbr",  # cbr | qp | vbr
+        "bitrate_mode": "cbr",  # cbr | qp | vbr | auto
         "quality": "20000",  # kbps for cbr, or medium/high/very_high/ultra for qp/vbr
         "replay_seconds": 60,
         "replay_storage": "ram",  # ram | disk
