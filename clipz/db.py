@@ -284,6 +284,36 @@ class ClipDatabase:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def prune_clip(self, clip: dict[str, Any], limit_bytes: int) -> bool:
+        # Keep favorites, renames and other cleanup runs from racing the unlink.
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM clips WHERE id = ? AND favorite = 0", (clip["id"],)).fetchone()
+            if not row or any(row[k] != clip[k] for k in ("filepath", "thumbnail_path", "size_bytes")):
+                return False
+            if conn.execute("SELECT SUM(size_bytes) FROM clips").fetchone()[0] <= limit_bytes:
+                return False
+            path = Path(row["filepath"])
+            try:
+                if path.is_file():
+                    path.unlink()
+                elif path.exists():
+                    return False
+            except OSError:
+                return False
+            if row["thumbnail_path"] and not conn.execute(
+                "SELECT 1 FROM clips WHERE id != ? AND (thumbnail_path = ? OR filepath = ?) LIMIT 1",
+                (row["id"], row["thumbnail_path"], row["thumbnail_path"]),
+            ).fetchone():
+                thumb = Path(row["thumbnail_path"])
+                try:
+                    if thumb.is_file():
+                        thumb.unlink()
+                except OSError:
+                    pass
+            conn.execute("DELETE FROM clips WHERE id = ?", (row["id"],))
+            return True
+
     def add_bookmark(self, game: str, label: str = "Highlight") -> int:
         with closing(self._connect()) as conn, conn:
             cur = conn.execute(

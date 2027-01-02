@@ -756,22 +756,8 @@ def enforce_storage_quota(db: ClipDatabase, max_storage_gb: float, *, dry_run: b
     for clip in db.oldest_non_favorites():
         if total <= limit_bytes:
             break
-        clip_path = Path(clip["filepath"])
-        thumb_path = Path(clip["thumbnail_path"]) if clip.get("thumbnail_path") else None
-        if not dry_run:
-            if clip_path.is_file():
-                try:
-                    clip_path.unlink()
-                except OSError:
-                    continue
-            elif clip_path.exists():
-                continue
-            if thumb_path and thumb_path.is_file():
-                try:
-                    thumb_path.unlink()
-                except OSError:
-                    pass
-            db.delete_clip(int(clip["id"]))
+        if not dry_run and not db.prune_clip(clip, limit_bytes):
+            continue
         total -= int(clip.get("size_bytes") or 0)
         removed.append(clip)
     return removed
