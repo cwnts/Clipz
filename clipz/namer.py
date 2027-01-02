@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import re
 import shutil
 from pathlib import Path
@@ -63,7 +64,7 @@ def build_clip_path(
 
     candidate = target_dir / f"{stem}.{clean_ext}"
     counter = 1
-    while candidate.exists():
+    while candidate.exists() or candidate.is_symlink():
         candidate = target_dir / f"{stem}_{counter}.{clean_ext}"
         counter += 1
     return candidate
@@ -81,12 +82,22 @@ def move_and_name_clip(
     if not source_file.is_file():
         raise FileNotFoundError(f"Source clip not found: {source_file}")
     ext = source_file.suffix.lstrip(".") or "mp4"
-    dest = build_clip_path(
-        cfg,
-        game_name=game_name,
-        trigger=trigger,
-        ext=ext,
-        timestamp=timestamp,
-    )
-    shutil.move(str(source_file), str(dest))
+    while True:
+        dest = build_clip_path(cfg, game_name=game_name, trigger=trigger, ext=ext, timestamp=timestamp)
+        try:
+            dest.touch(exist_ok=False)
+            break
+        except FileExistsError:
+            continue
+    try:
+        try:
+            source_file.replace(dest)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            shutil.copy2(source_file, dest)
+            source_file.unlink()
+    except OSError:
+        dest.unlink(missing_ok=True)
+        raise
     return dest

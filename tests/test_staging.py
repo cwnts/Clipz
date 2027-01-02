@@ -43,3 +43,18 @@ class Staging(unittest.TestCase):
                     mock.patch.object(ffbuffer.time, "strftime", return_value="stamp"), \
                     mock.patch.object(ffbuffer, "_to_mp4", return_value=""):
                 self.assertNotEqual(buffer.save(), buffer.save())
+
+    def test_competing_save_cannot_overwrite_another_clip(self):
+        from clipz import namer
+
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "source.mp4"
+            source.write_bytes(b"second")
+            cfg = {"general": {"clips_dir": folder, "filename_template": "clip"}}
+            first = namer.build_clip_path(cfg, game_name="Game")
+            first.write_bytes(b"first")
+            second = first.with_name("clip_1.mp4")
+            with mock.patch.object(namer, "build_clip_path", side_effect=[first, second]):
+                saved = namer.move_and_name_clip(source, cfg, game_name="Game")
+            self.assertEqual(first.read_bytes(), b"first")
+            self.assertEqual(saved.read_bytes(), b"second")
