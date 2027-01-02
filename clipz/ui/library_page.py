@@ -685,6 +685,7 @@ class PageHeader(QtWidgets.QWidget):
         self.game.setAccessibleName("Game")
         self.game.setIconSize(QtCore.QSize(16, 16))
         self.game.activated.connect(lambda _index: self.game_chosen.emit(str(self.game.currentData())))
+        self.setTabOrder(self.game, self.sort)
         for box in (self.sort, self.game):
             box.setProperty("quiet", "true")
             box.setFixedHeight(36)

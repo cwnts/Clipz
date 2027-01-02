@@ -72,7 +72,7 @@ class DiagnosticsPage(QtWidgets.QWidget):
 
         self.cards = {
             "replay": SummaryCard("Replay and GPU"),
-            "sound": SummaryCard("Sound and microphone"),
+            "sound": SummaryCard("Sound and mic"),
             "hotkeys": SummaryCard("Hotkeys in games"),
             "engine": SummaryCard("Recorder and editor"),
         }

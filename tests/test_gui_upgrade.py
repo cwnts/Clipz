@@ -628,6 +628,11 @@ class WindowTest(unittest.TestCase):
         grid.doItemsLayout()
         first = grid.visualRect(grid.model_.index(1))
         self.assertGreater(first.top(), header.sort.geometry().bottom() + 8)
+        self.assertIs(header.game.nextInFocusChain(), header.sort)
+        window.shell.strip.search_for("W" * 100)
+        heading = page.browse._empty.findChild(QtWidgets.QLabel, "cardTitle")
+        self.assertLessEqual(heading.width(), page.width())
+        self.assertIn("W" * 100, heading.toolTip())
         window._go("home")
         last = page.home.last
         game = catalog.game_of(last._session.clips[0])
@@ -636,6 +641,16 @@ class WindowTest(unittest.TestCase):
         self.assertEqual(last._older[-len(others) :], others)  # this game's own clips come first
         self.assertTrue(last._when_before(others[0]).startswith(catalog.game_of(others[0]) + ", "))
         self.assertNotIn(game, last._when_before(last._session.clips[0]))
+
+    def test_best_plays_look_past_the_favorites(self) -> None:
+        from clipz import catalog
+
+        clips = [
+            {"id": n, "game": "Counter-Strike 2", "trigger_type": "Ace" if n < 30 else "TripleKill", "created_at": 1e9 + n, "favorite": n < 30}
+            for n in range(33)
+        ]
+        shelves = {shelf.key: shelf.clips for shelf in catalog.Library(clips).shelves()}
+        self.assertEqual({clip["id"] for clip in shelves["best"]}, {30, 31, 32})
 
     def test_diagnostics_at_a_glance(self) -> None:
         window, page = self.window, self.window.diagnostics_page
@@ -646,7 +661,7 @@ class WindowTest(unittest.TestCase):
         said = {key: card.accessibleName() for key, card in page.cards.items()}
         self.assertTrue(said["replay"].startswith("Replay and GPU: Ready"))
         self.assertIn("RTX 4070", said["replay"])
-        self.assertTrue(said["sound"].startswith("Sound and microphone: "))
+        self.assertTrue(said["sound"].startswith("Sound and mic: "))
         self.assertTrue(said["hotkeys"].startswith("Hotkeys in games: Only in Clipz"))
         self.assertTrue(said["engine"].startswith("Recorder and editor: "))
         self.assertNotIn("Checking", said["engine"])

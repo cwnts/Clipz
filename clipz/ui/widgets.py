@@ -149,8 +149,7 @@ class ElidedLabel(QtWidgets.QLabel):
         painter = QtGui.QPainter(self)
         painter.setPen(self.palette().color(QtGui.QPalette.ColorRole.WindowText))
         text = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, self.width())
-        flags = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
-        painter.drawText(self.rect(), flags.value, text)
+        painter.drawText(self.rect(), self.alignment().value, text)
 
 
 class EmptyState(QtWidgets.QFrame):
@@ -164,7 +163,8 @@ class EmptyState(QtWidgets.QFrame):
         glyph = QtWidgets.QLabel()
         glyph.setPixmap(icons.pixmap(icon_name, "#808080", 40, 1.6))
         glyph.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        heading = QtWidgets.QLabel(title)
+        heading = ElidedLabel(title)  # it can quote a search of any length
+        heading.setToolTip(title)
         heading.setObjectName("cardTitle")
         heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
         body = QtWidgets.QLabel(text)
@@ -367,7 +367,7 @@ class ShortcutRow(QtWidgets.QWidget):
         self.edit = QtWidgets.QKeySequenceEdit()
         self.edit.setMaximumSequenceLength(1)
         self.edit.setClearButtonEnabled(True)
-        self.edit.setFixedWidth(210)
+        self.edit.setFixedWidth(250)  # room for four modifiers and a long key
         self.edit.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.edit.keySequenceChanged.connect(lambda _seq: self.changed.emit())
         layout.addWidget(self.edit, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
