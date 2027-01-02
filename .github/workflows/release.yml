@@ -3,6 +3,7 @@ name: Release
 # Builds everything that hangs on a release, tries out the finished files and uploads them.
 #
 # A real release (tag pushed, release drafted):   gh workflow run release.yml --ref v3.0.0 -f tag=v3.0.0
+# The files on a draft, before there is a tag:     gh workflow run release.yml --ref <branch> -f tag=v3.0.0
 # A dry run that uploads nothing:                 gh workflow run release.yml --ref <branch>
 # Publishing a release that has no files yet starts it too.
 on:
@@ -23,7 +24,7 @@ concurrency:
 
 env:
   TAG: ${{ github.event.release.tag_name || inputs.tag }}
-  REF: ${{ github.event.release.tag_name || inputs.tag || github.sha }}
+  REF: ${{ github.event.release.tag_name || github.sha }}
   PYTHONUTF8: "1"
 
 # Only plain `run` steps here: the repository's Actions policy allows no external actions.

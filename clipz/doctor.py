@@ -233,6 +233,6 @@ def run_doctor(cfg: dict[str, Any]) -> str:
 
     lines += ["", "Hotkeys:", *_hotkey_lines(cfg, compositor)]
     if missing:
-        packages = "sudo pacman -S --needed ffmpeg libnotify"
+        packages = "sudo pacman -S --needed ffmpeg"
         lines += ["", "To fix this:", f"  {packages if sysinfo.IS_LINUX else sysinfo.ffmpeg_install_hint()}"]
     return "\n".join(lines)

@@ -10,7 +10,7 @@ DESKTOP_DIR="${HOME}/.local/share/applications"
 ICON_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
 COLOR_DIR="${HOME}/.local/share/color-schemes"
 VERSION="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "${SCRIPT_DIR}/clipz/__init__.py")"
-PACKAGES=(python python-pyqt6 qt6-svg qt6-multimedia qt6-multimedia-ffmpeg layer-shell-qt ffmpeg libnotify libpipewire libglvnd clang curl)
+PACKAGES=(python python-pyqt6 qt6-svg qt6-multimedia qt6-multimedia-ffmpeg layer-shell-qt ffmpeg libpipewire libglvnd clang curl)
 
 SELF_CONTAINED=0
 for arg in "$@"; do

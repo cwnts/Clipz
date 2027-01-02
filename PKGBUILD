@@ -16,7 +16,6 @@ depends=(
     'qt6-multimedia-ffmpeg'
     'layer-shell-qt'
     'ffmpeg'
-    'libnotify'
     'libpipewire'
     'libglvnd'
 )
