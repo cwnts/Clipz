@@ -353,6 +353,11 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
         return cfg
     with target.open("rb") as fh:
         raw = tomllib.load(fh)
+    if isinstance(raw.get("autoclip"), bool):
+        raw["autoclip"] = {"enabled": raw["autoclip"]}
+    for section, default in DEFAULT_CONFIG.items():
+        if isinstance(default, dict) and section in raw and not isinstance(raw[section], dict):
+            del raw[section]
     cfg = _deep_merge(DEFAULT_CONFIG, raw)
     if "games" not in raw.get("autoclip", {}):
         cfg["autoclip"]["games"] = _games_of_old_settings(cfg["autoclip"])
