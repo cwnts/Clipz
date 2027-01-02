@@ -17,6 +17,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import socketserver
 import subprocess
@@ -27,13 +28,15 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import macos, sysinfo
-from .config import cache_dir, expand_path, runtime_dir
+from . import macos, qt_capture, sysinfo
+from .config import cache_dir, expand_path, recorded_fps, runtime_dir
 from .moments import clip_seconds, longest_buffer
 from .tools import probe_media
 
 SEGMENT_SECONDS = 2
 _BUFFER_NAME = "buffer"
+_NO_SCREEN = qt_capture.NO_SCREEN
+_SHARE_A_SCREEN = "Clipz was not allowed to see the screen. Start the recorder again and choose a screen to share."
 _encoder_cache: dict[str, str] = {}
 
 # Audio devices that capture what you hear (system audio) on Windows and macOS.
@@ -171,26 +174,22 @@ def capture_methods(cfg: dict[str, Any]) -> list[str]:
         use_helper = str(rec.get("capture_method", "auto")) != "avfoundation" and macos.helper_path()
         return ["screencapturekit", "avfoundation"] if use_helper else ["avfoundation"]
     if sysinfo.IS_LINUX and os.environ.get("WAYLAND_DISPLAY"):
-        from . import qt_capture
-
         if qt_capture.can_capture_wayland():
-            return ["qt_wayland", "x11grab"] if os.environ.get("DISPLAY") else ["qt_wayland"]
+            return ["qt_wayland"]  # x11grab would record black, because it sees no Wayland window
     return ["x11grab"]
 
 
 def _video_input(method: str, cfg: dict[str, Any]) -> tuple[list[str], list[str]]:
     """(input args, extra video-filter chain) for a capture method."""
     rec = cfg.get("recorder", {})
-    fps = int(rec.get("fps", 60))
+    fps = recorded_fps(rec)
     cursor = 1 if rec.get("capture_cursor", True) else 0
     if method == "custom":
         words = shlex.split(str(rec.get("ffmpeg_input")), posix=not sysinfo.IS_WINDOWS)
         # The Windows rules keep backslashes, but also the quotes around a path with spaces.
         return [word[1:-1] if len(word) > 1 and word[0] == word[-1] and word[0] in "\"'" else word for word in words], []
     if method == "qt_wayland":
-        from . import qt_capture
-
-        return qt_capture.ffmpeg_input_args(cfg), []
+        return qt_capture.ffmpeg_input_args(cfg), [f"fps={fps}"]
     if method == "ddagrab":
         return ["-f", "lavfi", "-i", f"ddagrab=output_idx=0:framerate={fps}:draw_mouse={cursor}"], ["hwdownload", "format=bgra"]
     if method == "gdigrab":
@@ -202,7 +201,7 @@ def _video_input(method: str, cfg: dict[str, Any]) -> tuple[list[str], list[str]
         fit = f"scale=w='min(iw,{width})':h='min(ih,{height})':force_original_aspect_ratio=decrease:force_divisible_by=2"
         # AVFoundation delivers BT.709 colours without saying so, and players would guess wrong.
         # It may also send pictures much faster than asked, which would leave the clip's clock running ahead.
-        return ["-thread_queue_size", "1024", "-f", "avfoundation", *capture, "-i", screen], [f"fps={fps}", fit, _BT709]
+        return ["-f", "avfoundation", *capture, "-i", screen], [f"fps={fps}", fit, _BT709]
     display = os.environ.get("DISPLAY", ":0")
     return ["-f", "x11grab", "-framerate", str(fps), "-draw_mouse", str(cursor), "-i", display], []
 
@@ -219,61 +218,40 @@ def _mac_max_size(rec: dict[str, Any]) -> tuple[int, int]:
     return min(width or 4096, 4096), min(height or 2304, 2304)
 
 
-def _audio_devices(cfg: dict[str, Any], method: str) -> list[str]:
-    """The devices to record next to the picture, system audio first. Not for ScreenCaptureKit, which has its own sound."""
+def sound_inputs(cfg: dict[str, Any], method: str) -> list[tuple[str, list[str]]]:
+    """(track, input for ffmpeg) of every sound next to the picture, system audio first. ScreenCaptureKit brings its own."""
+    if method in ("custom", "screencapturekit"):
+        return []
     rec = cfg.get("recorder", {})
     tracks = [str(t) for t in rec.get("audio_tracks", [])]
-    prefix = "windows" if sysinfo.IS_WINDOWS else "mac"
-    if not sysinfo.IS_WINDOWS and method != "avfoundation":
-        return []
-    devices: list[str] = []
+    found: list[tuple[str, list[str]]] = []
+    if sysinfo.IS_LINUX:
+        if "default_output" in tracks:
+            found.append(("default_output", ["-f", "pulse", "-i", "@DEFAULT_MONITOR@"]))
+        if "default_input" in tracks:
+            found.append(("default_input", ["-f", "pulse", "-i", "default"]))
+        return found
+    windows = sysinfo.IS_WINDOWS
+    prefix = "windows" if windows else "mac"
+
+    def source(device: str) -> list[str]:
+        return ["-f", "dshow", "-i", f"audio={device}"] if windows else ["-f", "avfoundation", "-i", f":{device}"]
+
     if "default_output" in tracks:
         system = str(rec.get(f"{prefix}_system_audio", "auto"))
         if system == "auto":
-            available = list_dshow_audio_devices() if sysinfo.IS_WINDOWS else list_avfoundation_audio_devices()
-            system = pick_system_audio_device(available)
+            system = pick_system_audio_device(list_dshow_audio_devices() if windows else list_avfoundation_audio_devices())
+            if windows and not system:
+                from . import win_audio
+
+                if win_audio.helper_path():
+                    found.append(("default_output", win_audio.loopback_input_args()))
         if system and system != "none":
-            devices.append(system)
-    if "default_input" in tracks:
-        mic = str(rec.get(f"{prefix}_mic_device", "")).strip()
-        if mic:
-            devices.append(mic)
-    return devices
-
-
-def _needs_windows_wasapi_loopback(cfg: dict[str, Any], method: str) -> bool:
-    """True when Windows wants system audio, has no DirectShow loopback device, and has our built-in WASAPI helper."""
-    if not sysinfo.IS_WINDOWS or method in ("custom", "screencapturekit", "qt_wayland"):
-        return False
-    rec = cfg.get("recorder", {})
-    tracks = [str(t) for t in rec.get("audio_tracks", [])]
-    if "default_output" not in tracks:
-        return False
-    system = str(rec.get("windows_system_audio", "auto"))
-    if system != "auto":
-        return False
-    if pick_system_audio_device(list_dshow_audio_devices()):
-        return False
-    from . import win_audio
-
-    return bool(win_audio.helper_path())
-
-
-def _audio_inputs(cfg: dict[str, Any], method: str) -> tuple[list[str], int]:
-    """(ffmpeg input args for audio, number of audio inputs) on Windows and macOS."""
-    args: list[str] = []
-    count = 0
-    if _needs_windows_wasapi_loopback(cfg, method):
-        from . import win_audio
-
-        args += win_audio.loopback_input_args()
-        count += 1
-    devices = _audio_devices(cfg, method)
-    for device in devices:
-        source = ["-f", "dshow", "-i", f"audio={device}"] if sysinfo.IS_WINDOWS else ["-f", "avfoundation", "-i", f":{device}"]
-        args += ["-thread_queue_size", "1024", *source]
-        count += 1
-    return args, count
+            found.append(("default_output", source(system)))
+    mic = str(rec.get(f"{prefix}_mic_device", "")).strip()
+    if "default_input" in tracks and mic:
+        found.append(("default_input", source(mic)))
+    return found
 
 
 def build_helper_command(cfg: dict[str, Any]) -> list[str]:
@@ -284,7 +262,7 @@ def build_helper_command(cfg: dict[str, Any]) -> list[str]:
     cmd = [
         macos.helper_path() or macos.HELPER, "capture",
         "--display", str(macos.display_number(rec.get("capture_target"))),
-        "--fps", str(int(rec.get("fps", 60))),
+        "--fps", str(recorded_fps(rec)),
         "--max-size", f"{width}x{height}",
         "--bitrate", str(_bitrate_kbps(str(rec.get("quality", "20000")))),
     ]  # fmt: skip
@@ -298,11 +276,12 @@ def build_helper_command(cfg: dict[str, Any]) -> list[str]:
 
 
 def build_ffmpeg_buffer_command(
-    cfg: dict[str, Any], buffer_dir: Path, method: str, encoder: str | None = None, *, ring_seconds: int = 0
+    cfg: dict[str, Any], buffer_dir: Path, method: str, encoder: str | None = None, *, ring_seconds: int = 0,
+    sounds: list[tuple[str, list[str]]] | None = None,
 ) -> list[str]:
     """ffmpeg command that records into a wrap-around ring of 2-second MPEG-TS segments."""
     rec = cfg.get("recorder", {})
-    fps = int(rec.get("fps", 60))
+    fps = recorded_fps(rec)
     audio_codec = ["-c:a", "aac", "-b:a", f"{int(rec.get('audio_bitrate_kbps', 160))}k"]
 
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y"]
@@ -313,17 +292,17 @@ def build_ffmpeg_buffer_command(
     else:
         video_args, filters = _video_input(method, cfg)
         resolution = str(rec.get("resolution", "0x0"))
-        if resolution and resolution != "0x0" and "x" in resolution and method != "avfoundation":
+        if resolution and resolution != "0x0" and "x" in resolution and method not in ("avfoundation", "qt_wayland"):
             filters = [*filters, "scale=" + resolution.replace("x", ":", 1)]
         filters = [*filters, "format=yuv420p"]
-        audio_args, audio_count = _audio_inputs(cfg, method)
+        sounds = sound_inputs(cfg, method) if sounds is None else sounds
         eco_mode = str(rec.get("gpu_eco_mode", "auto"))
         codec = str(rec.get("codec", "h264"))
         if codec == "auto":
-            codec = "hevc" if eco_mode == "eco" else "h264"
+            codec = "h264"
         encoder = encoder or choose_video_encoder(str(rec.get("ffmpeg_encoder", "auto")), codec)
-        cmd += [*video_args, *audio_args, "-map", "0:v:0"]
-        for index in range(audio_count):
+        cmd += [*video_args, *(word for _track, source in sounds for word in source), "-map", "0:v:0"]
+        for index in range(len(sounds)):
             cmd += ["-map", f"{index + 1}:a:0"]
         cmd += ["-vf", ",".join(filters)]
         cmd += _encoder_args(
@@ -331,10 +310,10 @@ def build_ffmpeg_buffer_command(
             bitrate_mode=str(rec.get("bitrate_mode", "cbr")), eco_mode=eco_mode,
         )
         cmd += ["-force_key_frames", f"expr:gte(t,n_forced*{SEGMENT_SECONDS})"]
-        if audio_count:
+        if sounds:
             cmd += audio_codec
-        if method == "avfoundation":
-            cmd += ["-af", "aresample=async=1000"] if audio_count else []
+        if sounds and method in ("avfoundation", "qt_wayland"):
+            cmd += ["-af", "aresample=async=1000"]
     wrap = math.ceil(max(ring_seconds, clip_seconds(cfg)) / SEGMENT_SECONDS) + 3
     cmd += [
         "-f", "segment",
@@ -349,16 +328,18 @@ def build_ffmpeg_buffer_command(
     return cmd
 
 
-def build_capture_commands(cfg: dict[str, Any], buffer_dir: Path, method: str, *, ring_seconds: int = 0) -> list[list[str]]:
+def build_capture_commands(
+    cfg: dict[str, Any], buffer_dir: Path, method: str, *, ring_seconds: int = 0,
+    sounds: list[tuple[str, list[str]]] | None = None,
+) -> list[list[str]]:
     """The programs that make up one capture, each feeding the next."""
-    ffmpeg = build_ffmpeg_buffer_command(cfg, buffer_dir, method, ring_seconds=ring_seconds)
+    sounds = sound_inputs(cfg, method) if sounds is None else sounds
+    ffmpeg = build_ffmpeg_buffer_command(cfg, buffer_dir, method, ring_seconds=ring_seconds, sounds=sounds)
     if method == "screencapturekit":
         return [build_helper_command(cfg), ffmpeg]
     if method == "qt_wayland":
-        from . import qt_capture
-
         return [qt_capture.build_capture_command(cfg), ffmpeg]
-    if _needs_windows_wasapi_loopback(cfg, method):
+    if any(source[-1] == "pipe:0" for _track, source in sounds):
         from . import win_audio
 
         return [win_audio.build_loopback_command(), ffmpeg]
@@ -377,13 +358,16 @@ def _log_path() -> Path:
 
 
 class _Capture:
-    """One running capture: ffmpeg alone, or the macOS helper feeding ffmpeg through a pipe."""
+    """One running capture: ffmpeg alone, or a helper feeding it picture or sound through a pipe."""
 
-    def __init__(self, commands: list[list[str]], log: Any) -> None:
+    def __init__(self, commands: list[list[str]], log: Any, *, helper_sends_all: bool = True) -> None:
+        self._helper_sends_all = helper_sends_all  # or else ffmpeg has other inputs, which go on without the helper
         self._helper: subprocess.Popen[bytes] | None = None
         feed: Any = subprocess.PIPE
         if len(commands) > 1:
-            self._helper = subprocess.Popen(commands[0], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
+            self._helper = subprocess.Popen(
+                commands[0], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, **sysinfo.no_window_kwargs()
+            )
             feed = self._helper.stdout
         try:
             self._ffmpeg = subprocess.Popen(commands[-1], stdin=feed, stdout=log, stderr=log, **sysinfo.no_window_kwargs())
@@ -412,11 +396,23 @@ class _Capture:
                 self._helper.stdin.close()
             except OSError:
                 pass
-        for process in (self._helper, self._ffmpeg):
-            try:
-                process.wait(timeout=6.0)
-            except subprocess.TimeoutExpired:
-                _force_end(process)
+        try:
+            self._helper.wait(timeout=6.0)
+        except subprocess.TimeoutExpired:
+            _force_end(self._helper)
+        if not self._helper_sends_all and self._ffmpeg.poll() is None:
+            if sysinfo.IS_WINDOWS:
+                _force_end(self._ffmpeg)  # has no gentler way without a console; the pieces are complete as they are
+                return
+            self._ffmpeg.send_signal(signal.SIGINT)
+        try:
+            self._ffmpeg.wait(timeout=6.0)
+        except subprocess.TimeoutExpired:
+            _force_end(self._ffmpeg)
+
+
+class SharingRefused(RuntimeError):
+    """The desktop did not let Clipz see the screen. Trying again would only ask the user again."""
 
 
 class FFmpegReplayBuffer:
@@ -429,7 +425,8 @@ class FFmpegReplayBuffer:
         self.proc: _Capture | None = None
         self.method = ""
         self.warning = ""  # something the user should know although recording works
-        self.stopped_by_user = False  # macOS lets the user end any screen recording from its menu bar
+        self.stopped_by_user = False  # macOS and Wayland let the user end or refuse any screen recording
+        self.sounds: list[str] = []  # the audio tracks that are really recorded
         self._capture_cfg = cfg
         self._microphone_check_at: float | None = None  # when to look again whether macOS allows the microphone
         self._hold = clip_seconds(cfg)
@@ -444,6 +441,11 @@ class FFmpegReplayBuffer:
 
     def is_running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
+
+    @property
+    def waiting(self) -> bool:
+        """On Wayland the capture runs before the user has chosen a screen. Until then there is no picture."""
+        return self.method == "qt_wayland" and self.is_running() and not self._segments()
 
     def _clear_segments(self) -> None:
         if self.buffer_dir.is_dir():
@@ -463,13 +465,24 @@ class FFmpegReplayBuffer:
         self.buffer_dir.mkdir(parents=True, exist_ok=True)
         self._clear_segments()
         errors: list[str] = []
+        attempts: list[tuple[str, list[tuple[str, list[str]]]]] = []
         for method in methods:
-            capture = self._launch(method)
+            sounds = sound_inputs(self._capture_cfg, method)
+            attempts += [(method, sounds), (method, [])] if sounds else [(method, [])]  # silent clips beat no clips
+        silent_because = ""
+        for method, sounds in attempts:
+            if method == "screencapturekit":
+                self.sounds = [str(track) for track in self._capture_cfg.get("recorder", {}).get("audio_tracks", [])]
+            else:
+                self.sounds = [track for track, _source in sounds]
+            capture = self._launch(method, sounds)
             deadline = time.monotonic() + 2.5
             while (code := capture.poll()) is None and time.monotonic() < deadline:
                 time.sleep(0.1)
             if code is None:
                 self.proc, self.method = capture, method
+                if silent_because == method:
+                    self.warning = "The sound could not be recorded, so clips are silent. Check the sound devices in Settings."
                 self._ring_done.clear()
                 self._ring_keeper = threading.Thread(target=self._keep_ring, name="clipz-ring", daemon=True)
                 self._ring_keeper.start()
@@ -477,12 +490,17 @@ class FFmpegReplayBuffer:
             capture.stop()
             if method == "screencapturekit" and code == macos.HELPER_NO_PERMISSION:
                 raise macos.PermissionNeeded(macos.permission_help("screen"))
+            if method == "qt_wayland" and code == _NO_SCREEN:
+                raise SharingRefused(_SHARE_A_SCREEN)
+            silent_because = method if sounds else ""
             errors.append(f"{method}: exited with code {code}")
         tail = _tail_of_log()
         raise RuntimeError("ffmpeg could not start capturing (" + "; ".join(errors) + ")" + (f":\n{tail}" if tail else ""))
 
-    def _launch(self, method: str) -> _Capture:
-        commands = build_capture_commands(self._capture_cfg, self.buffer_dir, method, ring_seconds=longest_buffer(self.cfg))
+    def _launch(self, method: str, sounds: list[tuple[str, list[str]]]) -> _Capture:
+        commands = build_capture_commands(
+            self._capture_cfg, self.buffer_dir, method, ring_seconds=longest_buffer(self.cfg), sounds=sounds
+        )
         log_file = _log_path()
         if log_file.is_file() and log_file.stat().st_size > 512 * 1024:
             log_file.write_text("", encoding="utf-8")
@@ -490,7 +508,7 @@ class FFmpegReplayBuffer:
             line = " | ".join(" ".join(command) for command in commands)
             log.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} starting ({method}): {line}\n".encode())
             log.flush()
-            return _Capture(commands, log)
+            return _Capture(commands, log, helper_sends_all=method == "screencapturekit" or not sounds)
 
     def _with_allowed_microphone(self) -> dict[str, Any]:
         """The settings to record with. Without permission for the microphone everything else is recorded all the same."""
@@ -519,6 +537,8 @@ class FFmpegReplayBuffer:
     def stop_reason(self) -> str:
         """What to tell the user after the capture ended on its own."""
         code = self.proc.poll() if self.proc else None
+        if self.method == "qt_wayland" and code == _NO_SCREEN:
+            return _SHARE_A_SCREEN
         if self.method == "screencapturekit":
             if code == macos.HELPER_NO_PERMISSION:
                 return macos.permission_help("screen")
@@ -531,7 +551,8 @@ class FFmpegReplayBuffer:
 
     def stop(self) -> None:
         if self.proc is not None:
-            self.stopped_by_user = self.method == "screencapturekit" and self.proc.poll() == macos.HELPER_STOPPED_BY_USER
+            ended_by_hand = {"screencapturekit": macos.HELPER_STOPPED_BY_USER, "qt_wayland": _NO_SCREEN}
+            self.stopped_by_user = self.method in ended_by_hand and self.proc.poll() == ended_by_hand[self.method]
             self.proc.stop()
         self.proc = None
         self._ring_done.set()

@@ -89,4 +89,4 @@ def build_mic_command(rate: int = 16000, channels: int = 1) -> list[str]:
 
 def loopback_input_args(rate: int = 48000) -> list[str]:
     """FFmpeg input arguments consuming build_loopback_command's stdout over pipe:0."""
-    return ["-thread_queue_size", "1024", "-f", "s16le", "-ar", str(rate), "-ac", "2", "-i", "pipe:0"]
+    return ["-f", "s16le", "-ar", str(rate), "-ac", "2", "-i", "pipe:0"]

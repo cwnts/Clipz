@@ -34,10 +34,14 @@ class Capture(unittest.TestCase):
 
             eco = command(gpu_eco_mode="eco", codec="auto", low_power_amd=True)
             self.assertEqual(eco.count("-low-power"), 1)
-            self.assertEqual([option(eco, arg) for arg in ("-low-power", "-k", "-bm", "-q")], ["yes", "hevc", "qp", "medium"])
+            self.assertEqual([option(eco, arg) for arg in ("-low-power", "-k", "-fm", "-f")], ["yes", "h264", "content", "30"])
+            self.assertEqual(option(command(gpu_eco_mode="eco", fps=24), "-f"), "24")
+            auto = command()
+            self.assertEqual([option(auto, arg) for arg in ("-k", "-fm", "-f")], ["h264", "content", "60"])
             quality = command(gpu_eco_mode="quality", codec="auto", bitrate_mode="auto", quality="20000")
             self.assertNotIn("-low-power", quality)
-            self.assertEqual([option(quality, arg) for arg in ("-k", "-bm", "-q")], ["h264", "qp", "high"])
+            self.assertEqual([option(quality, arg) for arg in ("-k", "-tune", "-f")], ["h264", "quality", "60"])
+            self.assertNotIn("content", quality)
             for mode, level in (("cbr", "12500"), ("vbr", "high"), ("qp", "ultra")):
                 explicit = command(gpu_eco_mode="eco", codec="h264", bitrate_mode=mode, quality=level)
                 self.assertEqual([option(explicit, arg) for arg in ("-k", "-bm", "-q")], ["h264", mode, level])
@@ -89,9 +93,9 @@ class Capture(unittest.TestCase):
 
     def test_replay_forwards_codec_and_eco_settings(self):
         cfg = {"recorder": {"ffmpeg_input": "-f lavfi -i testsrc", "codec": "auto", "gpu_eco_mode": "eco"}}
-        with mock.patch.object(ffbuffer, "choose_video_encoder", return_value="hevc_nvenc") as choose:
+        with mock.patch.object(ffbuffer, "choose_video_encoder", return_value="h264_nvenc") as choose:
             cmd = ffbuffer.build_ffmpeg_buffer_command(cfg, Path("ring"), "custom")
-        choose.assert_called_once_with("auto", "hevc")
+        choose.assert_called_once_with("auto", "h264")
         self.assertEqual(option(cmd, "-preset"), "p2")
 
     def test_cue_limits_are_separate_from_recording(self):
@@ -151,17 +155,19 @@ class Microphone(unittest.TestCase):
 
     def test_baseline_and_crest(self):
         for floor, peak in ((-65, -34), (-22, -7), (-9, -2)):
-            tracker = autoclip.AdaptiveLoudnessTracker()
+            tracker = autoclip.AdaptiveLoudnessTracker(-40)
             self.assertFalse(any(tracker.update(floor) for _ in range(60)))
             self.assertTrue(all(tracker.update(peak) for _ in range(3)))
             self.assertFalse(tracker.update(floor))
+        quiet = autoclip.AdaptiveLoudnessTracker(-20)
+        self.assertFalse(any(quiet.update(level) for level in [-60] * 20 + [-21]), "not as loud as the user wants")
         tracker = autoclip.AdaptiveLoudnessTracker(-20)
         self.assertFalse(any(tracker.update(-3) for _ in range(100)))
         self.assertFalse(any(tracker.update(-30) for _ in range(60)))
         self.assertTrue(tracker.update(-20))
 
     def test_long_threshold_does_not_absorb_a_sustained_cheer(self):
-        tracker = autoclip.AdaptiveLoudnessTracker(hold_chunks=60)
+        tracker = autoclip.AdaptiveLoudnessTracker(-30, hold_chunks=60)
         for _ in range(10):
             tracker.update(-50)
         for _ in range(60):
@@ -174,6 +180,7 @@ class Microphone(unittest.TestCase):
     def test_duration_gate_and_no_repeats(self):
         def samples(amplitude, count):
             return struct.pack("<h", amplitude) * 1600 * count
+        self.engine.ac["audio_spike_threshold_db"] = -30
         data = samples(5, 10) + samples(1600, 2) + samples(5, 5) + samples(1600, 15)
         proc = mock.Mock(stdout=io.BytesIO(data), stdin=None)
         with mock.patch.object(subprocess, "Popen", return_value=proc), mock.patch.object(self.engine, "_hear_a_loud_moment") as hit:
@@ -203,6 +210,7 @@ class Microphone(unittest.TestCase):
             mock.patch.multiple(sysinfo, IS_WINDOWS=True, IS_MACOS=False),
             mock.patch.object(ffbuffer, "ffmpeg_path", return_value="ffmpeg.exe"),
             mock.patch.object(ffbuffer, "list_dshow_audio_devices", return_value=["Stereo Mix", "Desk Mic"]) as devices,
+            mock.patch("clipz.win_audio.helper_path", return_value=None) as helper,
         ):
             cmd = self.engine._microphone_command(self.stop)
             self.assertEqual(option(cmd, "-f"), "dshow")
@@ -211,6 +219,9 @@ class Microphone(unittest.TestCase):
             self.assertFalse(self.engine._microphone_command(self.stop))
             self.engine.ac["audio_spike_source"] = "USB Mic"
             self.assertEqual(option(self.engine._microphone_command(self.stop), "-i"), "audio=USB Mic")
+            self.engine.ac.pop("audio_spike_source")
+            helper.return_value = "clipz-win-audio.exe"
+            self.assertEqual(self.engine._microphone_command(self.stop)[0], "clipz-win-audio.exe")
 
     def test_mac_fallback_respects_permission(self):
         with (
@@ -288,7 +299,7 @@ class SmartSearch(unittest.TestCase):
             ("is:fav", [1]), ("FAV", [1]), ("favorites", [1]), ("starred", [1]),
             ("is:new", [1, 4]), ("unwatched", [1, 4]), ("medal:gold", [1]), ("gold", [1, 4]),
             ("medal:silver", [2]), ("silver", [2, 4]), ("bronze", [3]), ("medal:bronze", [3]),
-            ("has:medal", [1, 2, 3]), ("4k", [1]), ("1440p", [1, 2]), ("1080p", [3]), ("720p", [4, 5]),
+            ("has:medal", [1, 2, 3]), ("4k", [1]), ("1440p", [1, 2]), ("1080p", [3]), ("720p", [4, 5]), (">30", [1, 2, 5]),
             (">30s", [1, 2, 5]), ("<15s", [4]), (">=60s", [1, 2, 5]), (">1m", [1, 5]), ("<2m", [1, 2, 3, 4]),
             ("is:auto", [1, 2, 3]), ("highlights", [1, 2, 3]), ("is:manual", [4]), ("is:edited", [5]),
             ("counter is:auto >=0.5m <1m", [3]), ("is:fav gold 4K", [1]), ("gold rush silver", [4]),
@@ -305,12 +316,11 @@ class SmartSearch(unittest.TestCase):
 class GameDiscovery(unittest.TestCase):
     def test_program_names_and_aliases(self):
         examples = {
-            "Helldivers2": "Helldivers 2", "pathofexile2": "Path of Exile 2", "PathOfExileSteam": "Path of Exile 2",
+            "Helldivers2": "Helldivers 2", "pathofexile2": "Path of Exile 2", 
             "project8": "Deadlock", "bg3_dx11": "Baldur's Gate 3", "bg3": "Baldur's Gate 3",
             "b1-win64-shipping": "Black Myth: Wukong", "MonsterHunterWilds": "Monster Hunter Wilds",
-            "kingdomcome": "Kingdom Come: Deliverance II", "Client-Win64-Shipping": "Wuthering Waves",
             "palworld-win64-shipping": "Palworld", "enshrouded": "Enshrouded", "lethal company": "Lethal Company",
-            "repo": "R.E.P.O.", "phasmophobia": "Phasmophobia", "discovery": "The Finals",
+            "phasmophobia": "Phasmophobia",
             "arkascended": "ARK: Survival Ascended", "terraria": "Terraria", "factorio": "Factorio",
             "factorygame-win64-shipping": "Satisfactory", "rimworldwin64": "RimWorld", "rimworldlinux": "RimWorld",
             "Stardew Valley": "Stardew Valley", "hades2": "Hades II", "noita": "Noita", "subnautica": "Subnautica",
@@ -323,6 +333,8 @@ class GameDiscovery(unittest.TestCase):
             with self.subTest(program=program):
                 self.assertEqual(games.game_of_program(program + ".exe"), title)
                 self.assertEqual(games.canonical_game(title.lower()), title)
+        for shared in ("PathOfExileSteam", "KingdomCome", "Client-Win64-Shipping", "repo", "Discovery"):
+            self.assertNotIn(shared.lower(), games._PROGRAMS, "other games have a program of this name too")
         self.assertEqual(games.canonical_game("BG3"), "Baldur's Gate 3")
         self.assertEqual(games.canonical_game("  HELLDIVERS™   2  "), "Helldivers 2")
         self.assertEqual(games.game_of_program("RimWorldLinux.x86_64"), "RimWorld")

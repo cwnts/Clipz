@@ -133,13 +133,11 @@ class _FilmWorker(QtCore.QThread):
             return
 
 
-def find_action(path: Path, duration: float) -> list[float]:
+def find_action(path: Path, duration: float, cancel: threading.Event | None = None) -> list[float]:
     """Where the action is in a clip that no game has marked, in seconds. Never empty."""
-    detect = getattr(clipz_tools, "detect_action_moments", None)
-    found = detect(path) if detect else []
+    found = clipz_tools.detect_action_moments(path, cancel=cancel)
     # Each moment comes with a label: (seconds, "ActionPeak").
-    times = [float(moment[0] if isinstance(moment, (tuple, list)) else moment) for moment in found or []]
-    return times or [clipz_tools.pick_still_time(path, duration, duration * 0.6)]
+    return [at for at, _label in found] or [clipz_tools.pick_still_time(path, duration, duration * 0.6, cancel)]
 
 
 class _ActionWorker(QtCore.QThread):
@@ -154,7 +152,7 @@ class _ActionWorker(QtCore.QThread):
 
     def run(self) -> None:
         try:
-            times = find_action(Path(self._path), self._duration)
+            times = find_action(Path(self._path), self._duration, self.stopping)
         except Exception:  # noqa: BLE001 (an unreadable clip still gets its likeliest place)
             times = [self._duration * 0.6]
         if not self.stopping.is_set():
@@ -233,6 +231,7 @@ class EditorPage(QtWidgets.QWidget):
         self._covered = False
         self._after_double_click = False
         self._workers: list[_FilmWorker | _ActionWorker] = []
+        self._searched = ""  # the edit that the running search for action is for
         self._click_timer = QtCore.QTimer(self)
         self._click_timer.setSingleShot(True)
         self._click_timer.timeout.connect(self.toggle_play)
@@ -895,6 +894,10 @@ class EditorPage(QtWidgets.QWidget):
         self.sound_panel.set_tracks(tracks)
         self.cut_panel.set_moments(self._moments)
         self.cut_panel.set_looking(False)
+        self._searched = ""
+        for worker in self._workers:
+            if isinstance(worker, _ActionWorker):
+                worker.stopping.set()
         self.canvas.clear()
         edit = Edit.from_json(str(clip.get("edit") or ""), duration)
         self.timeline.load(edit, self._moments)
@@ -933,6 +936,7 @@ class EditorPage(QtWidgets.QWidget):
         if not self._loaded_path or self.desk.edit.duration <= 0:
             return
         self.cut_panel.set_looking(True)
+        self._searched = self.desk.edit.to_json()
         worker = _ActionWorker(self._loaded_path, self.desk.edit.duration, self)
         worker.found.connect(self._on_action)
         self._start_worker(worker)
@@ -940,7 +944,8 @@ class EditorPage(QtWidgets.QWidget):
     def _on_action(self, path: str, times: list[float]) -> None:
         if path == self._loaded_path:
             self.cut_panel.set_looking(False)
-            self.desk.change(lambda edit: edit.keep_only(times, before=4.0, after=2.5))
+            if self._searched == self.desk.edit.to_json():  # never undo what was cut by hand in the meantime
+                self.desk.change(lambda edit: edit.keep_only(times, before=4.0, after=2.5))
 
     def _on_strip(self, path: str, strip: str) -> None:
         if path == self._loaded_path:

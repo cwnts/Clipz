@@ -638,22 +638,8 @@ _NOTHING = {
 }
 
 
-#: Words in a search that ask for a kind of clip, and what such a clip is.
-TOKENS: dict[str, tuple[str, Callable[[Clip], bool]]] = {
-    "unwatched": ("Unwatched", is_new),
-    "gold": ("Gold", lambda clip: catalog.medal(clip) == "gold"),
-    "favorites": ("Favorites", lambda clip: bool(clip.get("favorite"))),
-}
-
-
-def search(library: catalog.Library, query: str, **narrowed: str) -> list[Clip]:
-    """`Library.browse` that understands the words in TOKENS too. What is called "gold" is still found by its name."""
-    words = query.lower().split()
-    found = library.browse(query=" ".join(word for word in words if word not in TOKENS), **narrowed)
-    for word in TOKENS.keys() & set(words):
-        named = {int(clip["id"]) for clip in library.browse(query=word)}
-        found = [clip for clip in found if TOKENS[word][1](clip) or int(clip["id"]) in named]
-    return found
+#: Words in a search that ask for a kind of clip, see catalog._matches(), and what they are called.
+TOKENS = {"unwatched": "Unwatched", "gold": "Gold", "favorites": "Favorites"}
 
 
 class PageHeader(QtWidgets.QWidget):
@@ -677,7 +663,7 @@ class PageHeader(QtWidgets.QWidget):
         self._haze: QtGui.QImage | None = None
         self.tally = Tally(self)
         self.chips = {key: self._chip(key, label, self.kind_chosen) for key, label in _KINDS}
-        self.tokens = {key: self._chip(key, label, self.token_clicked) for key, (label, _test) in TOKENS.items()}
+        self.tokens = {key: self._chip(key, label, self.token_clicked) for key, label in TOKENS.items()}
         self.sort = QtWidgets.QComboBox(self)
         self.sort.setAccessibleName("Order")
         for key, label in catalog.SORTS.items():
@@ -885,7 +871,7 @@ class BrowseView(QtWidgets.QWidget):
     def refresh(self) -> None:
         page = self.place[5:] if self.place.startswith("game:") else ""
         view = "favorites" if self.place == "favorites" else self.kind
-        clips = search(self.library, self.query, game=page or self.game, view=view, sort=self.sort)
+        clips = self.library.browse(query=self.query, game=page or self.game, view=view, sort=self.sort)
         self._show_header(page, len(clips))
         delegate = self.grid.delegate
         delegate.game_known = bool(page or self.game)

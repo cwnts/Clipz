@@ -572,11 +572,11 @@ class GlobalShortcutsPortal(QtCore.QObject):
             self._shortcuts = dict(shortcuts)
             self._generation += 1
             generation = self._generation
-        self._close_current_session()
+            old_session, self._session_handle = self._session_handle, ""
         token = f"clipz_{uuid.uuid4().hex[:16]}"
         threading.Thread(
             target=self._create_session_async,
-            args=(token, generation),
+            args=(token, generation, old_session),
             name="clipz-portal-register",
             daemon=True,
         ).start()
@@ -587,13 +587,15 @@ class GlobalShortcutsPortal(QtCore.QObject):
         self._close_current_session()
 
     def shutdown(self) -> None:
-        self.close_session()
-        bus, self._bus = self._bus, None
+        with self._lock:
+            self._generation += 1
+            self._session_handle = ""
+        bus, self._bus = self._bus, None  # the portal ends the session together with the connection
         if bus is not None:
             bus.close()
 
     def _ensure_bus(self) -> None:
-        if self._bus is not None:
+        if self._bus is not None and not self._bus.closed:
             return
         from .dbus_wire import DBusError, SessionBus
 
@@ -628,8 +630,11 @@ class GlobalShortcutsPortal(QtCore.QObject):
             if str(msg.args[0]) == self._session_handle:
                 self.activated.emit(str(msg.args[1]))
 
-    def _create_session_async(self, token: str, generation: int) -> None:
+    def _create_session_async(self, token: str, generation: int, old_session: str) -> None:
         from .dbus_wire import DBusError, Variant
+
+        if old_session:
+            self._close_portal_session(old_session)
 
         with self._lock:
             if generation != self._generation or self._bus is None:

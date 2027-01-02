@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from ..catalog import event_title
+from ..config import recorded_fps
 from ..games_live import in_words, profile_of, settings_for
 
 # kind: ok | warn | error | off  (drives the dot / card accent colour)
@@ -77,7 +78,7 @@ def describe_recorder(status: dict[str, Any] | None, cfg: dict[str, Any], *, sta
         return "Not responding", "The background recorder stopped answering. Turn it off and on again.", "error"
     if state == "recording":
         gpu = describe_gpu(status)
-        detail = f"Keeping the last {format_span(seconds)}, {rec.get('fps', 60)} frames per second."
+        detail = f"Keeping the last {format_span(seconds)}, {recorded_fps(rec)} frames per second."
         return "Ready", f"{detail} {gpu}." if gpu else detail, "ok"
     if state == "waiting_for_game":
         return "Waiting for a game", "Recording starts by itself when you launch one.", "warn"
@@ -154,12 +155,17 @@ def describe_hotkeys(enabled: bool, summary: str, states: dict[str, Any]) -> Sta
 def describe_sound(status: dict[str, Any] | None, cfg: dict[str, Any]) -> Status:
     """Which sounds end up in a clip."""
     names = {"default_output": "game sound", "default_input": "your microphone"}
-    tracks = cfg.get("recorder", {}).get("audio_tracks", [])
+    recorder = (status or {}).get("recorder") or {}
+    recording = recorder.get("state") == "recording"
+    wanted = cfg.get("recorder", {}).get("audio_tracks", [])
+    tracks = recorder.get("sound", wanted) if recording else wanted
     heard = list(dict.fromkeys(names.get(str(track), "another source") for track in tracks))
+    if not heard and wanted:
+        return "No sound", str(recorder.get("warning") or "No sound device was found. Choose one under Recording in Settings.")[:140], "warn"
     if not heard:
         return "No sound", "Clips are silent. Turn on a sound under Recording in Settings.", "warn"
     detail = f"{' and '.join(heard)}{', on separate tracks' if len(heard) > 1 else ' only'}.".capitalize()
-    return ("Recording" if status is not None else "Ready"), detail, "ok" if status is not None else "off"
+    return ("Recording" if recording else "Ready"), detail, "ok" if recording else "off"
 
 
 def describe_engine(ffmpeg: str, problem: str) -> Status:

@@ -87,7 +87,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "fps": 60,
         "resolution": "0x0",  # 0x0 = native resolution, or e.g. 1920x1080
         "container": "mp4",  # mp4 | mkv
-        "gpu_eco_mode": "auto",  # auto | eco | quality
+        "gpu_eco_mode": "auto",  # auto | eco (at most ECO_FPS pictures a second) | quality
         "codec": "h264",  # h264 | hevc | av1 | auto
         "bitrate_mode": "cbr",  # cbr | qp | vbr | auto
         "quality": "20000",  # kbps for cbr, or medium/high/very_high/ultra for qp/vbr
@@ -333,6 +333,15 @@ def _games_of_old_settings(autoclip: dict[str, Any]) -> dict[str, Any]:
         counter_strike["defuse"] = False
     games = {"Counter-Strike 2": counter_strike, "Dota 2": {"kill": True} if streak <= 2 else {}}
     return {game: {"plays": plays} for game, plays in games.items() if plays}
+
+
+ECO_FPS = 30
+
+
+def recorded_fps(rec: dict[str, Any]) -> int:
+    """Pictures per second that are really recorded. Fewer of them is what spares every graphics card."""
+    fps = int(rec.get("fps", 60))
+    return min(fps, ECO_FPS) if rec.get("gpu_eco_mode") == "eco" else fps
 
 
 def load_config(path: Path | None = None) -> dict[str, Any]:

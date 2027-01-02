@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -123,7 +124,11 @@ class StatusWords(unittest.TestCase):
 
     def test_sound_eco_and_engine(self) -> None:
         both = {"recorder": {"audio_tracks": ["default_output", "default_input"]}}
-        self.assertEqual(describe_sound({}, both), ("Recording", "Game sound and your microphone, on separate tracks.", "ok"))
+        on = {"recorder": {"state": "recording"}}
+        self.assertEqual(describe_sound({}, both)[0], "Ready", "the recorder is off")
+        silent = {"recorder": {"state": "recording", "sound": [], "warning": "No sound."}}
+        self.assertEqual(describe_sound(silent, both), ("No sound", "No sound.", "warn"))
+        self.assertEqual(describe_sound(on, both), ("Recording", "Game sound and your microphone, on separate tracks.", "ok"))
         self.assertEqual(describe_sound(None, {"recorder": {"audio_tracks": ["default_output"]}}), ("Ready", "Game sound only.", "off"))
         self.assertEqual(describe_sound({}, {})[2], "warn")
         self.assertEqual((describe_eco(True)[2], describe_eco(False)[2]), ("ok", "off"))
@@ -187,22 +192,20 @@ class PreviewFrames(unittest.TestCase):
 class FindingTheAction(unittest.TestCase):
     def find(self, detect: Any) -> list[float]:
         with (
-            mock.patch.object(editor_page.clipz_tools, "detect_action_moments", detect, create=True),
+            mock.patch.object(editor_page.clipz_tools, "detect_action_moments", detect),
             mock.patch.object(editor_page.clipz_tools, "pick_still_time", return_value=4.8) as pick,
         ):
             found = editor_page.find_action(Path("clip.mp4"), 8.0)
             if not pick.called:
                 return found
-            pick.assert_called_once_with(Path("clip.mp4"), 8.0, 8.0 * 0.6)
+            pick.assert_called_once_with(Path("clip.mp4"), 8.0, 8.0 * 0.6, None)
             return found
 
-    def test_moments_come_with_or_without_a_label(self) -> None:
-        self.assertEqual(self.find(lambda _path: [(2.5, "ActionPeak"), (7.0, "ActionPeak")]), [2.5, 7.0])
-        self.assertEqual(self.find(lambda _path: [1, 2.5]), [1.0, 2.5])
+    def test_moments_come_without_their_label(self) -> None:
+        self.assertEqual(self.find(lambda _path, cancel: [(2.5, "ActionPeak"), (7.0, "ActionPeak")]), [2.5, 7.0])
 
     def test_the_best_picture_is_the_way_out(self) -> None:
-        self.assertEqual(self.find(lambda _path: []), [4.8])
-        self.assertEqual(self.find(None), [4.8])
+        self.assertEqual(self.find(lambda _path, cancel: []), [4.8])
 
 
 @unittest.skipIf(sys.platform == "win32", "Windows has no such signals")
@@ -570,17 +573,27 @@ class WindowTest(unittest.TestCase):
             QTest.mouseClick(panel.smart, LEFT)
             self.assertFalse(panel.smart.isEnabled())
             self.assertTrue(wait_for(panel.smart.isEnabled))
-        self.assertEqual(find.call_args.args, (Path(str(self.window.editor_page._clip["filepath"])), SECONDS))
+        self.assertEqual(find.call_args.args[:2], (Path(str(self.window.editor_page._clip["filepath"])), SECONDS))
         self.assertEqual([(part.start, part.end) for part in desk.edit.parts], [(1.0, 7.5)])
         desk.undo()
         self.assertTrue(desk.edit.untouched())
 
     def test_smart_trim_works_on_a_real_file_without_any_help(self) -> None:
         desk, panel = self.edit_clip("Manual"), self.window.editor_page.cut_panel
-        with mock.patch.object(editor_page.clipz_tools, "detect_action_moments", None, create=True):
+        with mock.patch.object(editor_page.clipz_tools, "detect_action_moments", return_value=[]):
             QTest.mouseClick(panel.smart, LEFT)
             self.assertTrue(wait_for(panel.smart.isEnabled, 60))
         self.assertLess(desk.edit.length(), SECONDS)
+
+    def test_a_cut_made_by_hand_during_the_search_stays(self) -> None:
+        desk, panel = self.edit_clip("Manual"), self.window.editor_page.cut_panel
+        go_on = threading.Event()
+        with mock.patch.object(editor_page, "find_action", side_effect=lambda *_: go_on.wait(10) and [5.0]):
+            QTest.mouseClick(panel.smart, LEFT)
+            desk.change(lambda edit: edit.keep_only([2.0], before=1.0, after=1.0))
+            go_on.set()
+            self.assertTrue(wait_for(panel.smart.isEnabled))
+        self.assertEqual([(part.start, part.end) for part in desk.edit.parts], [(1.0, 3.0)])
 
     def test_the_action_of_another_clip_is_ignored(self) -> None:
         desk = self.edit_clip("Manual")

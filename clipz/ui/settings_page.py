@@ -201,11 +201,13 @@ class SettingsPage(QtWidgets.QWidget):
         side.addStretch()
         about = QtWidgets.QLabel(f"Clipz {__version__}")
         about.setObjectName("settingHint")
+        about.setIndent(14)  # in line with the buttons above it
         diagnostics = QtWidgets.QPushButton("Diagnostics")
-        diagnostics.setObjectName("textLink")
+        diagnostics.setObjectName("navButton")
+        diagnostics.setFixedWidth(190)
         diagnostics.setCursor(Qt.CursorShape.PointingHandCursor)
         diagnostics.clicked.connect(self.diagnostics_requested)
-        side.addWidget(diagnostics, 0, Qt.AlignmentFlag.AlignLeft)
+        side.addWidget(diagnostics)
         side.addWidget(about)
         side.addSpacing(24)
         self._nav_group.idClicked.connect(self._stack.setCurrentIndex)
@@ -492,7 +494,7 @@ class SettingsPage(QtWidgets.QWidget):
         picture.add_row(
             setting_row(
                 "GPU Eco mode",
-                "How much of the graphics card the recorder may use. Saving more leaves more for your game.",
+                "Automatic does no work while the picture stands still, where your computer can do that. Maximum savings also records at most 30 frames per second.",
                 self._choice(
                     "recorder",
                     "gpu_eco_mode",

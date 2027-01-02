@@ -111,12 +111,6 @@ def setup_bundled_tools() -> None:
         if (folder / ("ffmpeg.exe" if IS_WINDOWS else "ffmpeg")).is_file():
             if str(folder) not in path:
                 path.insert(0, str(folder))
-            if IS_LINUX:
-                lib_dir = folder.parent / "lib"
-                if lib_dir.is_dir():
-                    ld_known = [p for p in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep) if p]
-                    if str(lib_dir) not in ld_known:
-                        os.environ["LD_LIBRARY_PATH"] = os.pathsep.join([str(lib_dir), *ld_known])
             break
     if path != known:
         os.environ["PATH"] = os.pathsep.join(path)
@@ -131,7 +125,7 @@ def gpu_summary(*, max_age_sec: float = 5.0) -> dict[str, Any]:
     import time
 
     now = time.monotonic()
-    if _gpu_cache[1] and (now - _gpu_cache[0]) < max_age_sec:
+    if _gpu_cache[0] and (now - _gpu_cache[0]) < max_age_sec:
         return dict(_gpu_cache[1])
 
     info: dict[str, Any] = {}

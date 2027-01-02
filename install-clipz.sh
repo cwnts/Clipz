@@ -31,6 +31,30 @@ else
     SELF_CONTAINED=1
 fi
 
+# Everything that can fail comes before the installed copy is replaced, so a failed update leaves it working.
+if [ "${SELF_CONTAINED}" -eq 1 ]; then
+    if [ "$(uname -m)" != "x86_64" ]; then
+        echo "The self-contained install needs a 64-bit Intel or AMD computer." >&2
+        exit 1
+    fi
+    if ! python3 -c 'import sys, venv, ensurepip; raise SystemExit(sys.version_info < (3, 11))' 2>/dev/null; then
+        echo "The self-contained install needs Python 3.11 or newer with its venv module (python3-venv on Debian and Ubuntu)." >&2
+        exit 1
+    fi
+    echo "==> Downloading Qt and FFmpeg for Clipz..."
+    mkdir -p "${LIB_DIR}"
+    python3 -m venv --clear "${LIB_DIR}/venv.new"
+    grep -i '^PyQt6' "${SCRIPT_DIR}/packaging/requirements.txt" > "${LIB_DIR}/venv.new/requirements.txt"
+    "${LIB_DIR}/venv.new/bin/python" -m pip install -q --disable-pip-version-check -r "${LIB_DIR}/venv.new/requirements.txt"
+    if [ ! -x "${LIB_DIR}/ffmpeg/bin/ffmpeg" ]; then
+        "${LIB_DIR}/venv.new/bin/python" "${SCRIPT_DIR}/packaging/fetch_ffmpeg.py" "${LIB_DIR}/ffmpeg"
+    fi
+    "${LIB_DIR}/ffmpeg/bin/ffmpeg" -hide_banner -loglevel error -version >/dev/null
+    (cd "${SCRIPT_DIR}" && PYTHONDONTWRITEBYTECODE=1 "${LIB_DIR}/venv.new/bin/python" -c 'import clipz.ui.window')
+    rm -rf "${LIB_DIR}/venv"
+    mv "${LIB_DIR}/venv.new" "${LIB_DIR}/venv"  # only its python is used, by full path, so it can move
+fi
+
 echo "==> Installing Clipz ${VERSION} into ${PREFIX}..."
 mkdir -p "${BIN_DIR}" "${LIB_DIR}" "${SYSTEMD_DIR}" "${DESKTOP_DIR}" "${ICON_DIR}" "${COLOR_DIR}"
 rm -rf "${LIB_DIR}/clipz"
@@ -38,18 +62,11 @@ cp -r "${SCRIPT_DIR}/clipz" "${LIB_DIR}/clipz"
 find "${LIB_DIR}/clipz" -type d -name __pycache__ -prune -exec rm -rf -- {} +
 
 if [ "${SELF_CONTAINED}" -eq 1 ]; then
-    echo "==> Setting up self-contained Python runtime & bundled FFmpeg (zero system packages needed)..."
-    python3 -m venv "${LIB_DIR}/venv"
-    "${LIB_DIR}/venv/bin/python" -m pip install -q --disable-pip-version-check --upgrade PyQt6
-    if [ ! -x "${LIB_DIR}/ffmpeg/bin/ffmpeg" ]; then
-        "${LIB_DIR}/venv/bin/python" "${SCRIPT_DIR}/packaging/fetch_ffmpeg.py" "${LIB_DIR}/ffmpeg"
-    fi
     cat > "${BIN_DIR}/clipz" << 'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="${HOME}/.local/lib/clipz"
 export PATH="${ROOT}/ffmpeg/bin:${PATH}"
-export LD_LIBRARY_PATH="${ROOT}/ffmpeg/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export PYTHONPATH="${ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 exec "${ROOT}/venv/bin/python" -m clipz "$@"
 EOF
@@ -58,7 +75,6 @@ EOF
 set -euo pipefail
 ROOT="${HOME}/.local/lib/clipz"
 export PATH="${ROOT}/ffmpeg/bin:${PATH}"
-export LD_LIBRARY_PATH="${ROOT}/ffmpeg/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export PYTHONPATH="${ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 exec "${ROOT}/venv/bin/python" -c "import sys; from clipz.gui import launch_desktop_app; raise SystemExit(launch_desktop_app(sys.argv[1:]))" "$@"
 EOF

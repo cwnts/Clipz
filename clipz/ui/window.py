@@ -36,7 +36,7 @@ from .diagnostics_page import DiagnosticsPage
 from .editor_page import EditorPage
 from .exporting import ExportJob, reel_of
 from .gameart import GameArt
-from .library_page import LibraryPage, Readiness, search
+from .library_page import LibraryPage, Readiness
 from .marks import key_text
 from .overlay_session import recording_since
 from .overlay_window import GameOverlay
@@ -572,7 +572,7 @@ class ClipzWindow(QtWidgets.QMainWindow):
                 "Recent clips", catalog.title_of(clip), "film", lambda clip=clip: self._play(clip),
                 note=f"{catalog.game_of(clip)}, {catalog.when_short(clip)}",
             )
-            for clip in search(self.library_page.library, query)[:6]
+            for clip in self.library_page.library.browse(query=query)[:6]
         ]  # fmt: skip
 
     def _apply_hotkeys(self) -> None:

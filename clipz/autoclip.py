@@ -106,7 +106,7 @@ def calculate_pcm16_rms_db(pcm_bytes: bytes) -> float:
 
 
 class AdaptiveLoudnessTracker:
-    """Detect a rise over the last five seconds of 100 ms microphone levels."""
+    """Loud is at least as loud as the user has set, and a rise over the last five seconds of 100 ms levels."""
 
     def __init__(self, threshold_db: float = -6.0, *, hold_chunks: int = 1) -> None:
         self.threshold_db = threshold_db
@@ -115,11 +115,9 @@ class AdaptiveLoudnessTracker:
         self._levels: deque[float] = deque(maxlen=50)
 
     def update(self, db: float) -> bool:
-        """A quiet mic can peak below the configured ceiling. A steady loud room still needs a crest."""
         ready = len(self._levels) >= 5
         floor = statistics.median(self._levels) if ready else db
-        target = min(self.threshold_db, max(-45.0, floor + 12.0))
-        above = ready and db >= max(target, floor + 6.0)
+        above = ready and db >= max(self.threshold_db, floor + 6.0)
         self.hot_chunks = self.hot_chunks + 1 if above else 0
         # A long configured minimum duration must not raise its own floor before it can fire.
         if not above or self.hot_chunks >= self._hold_chunks:
@@ -326,8 +324,8 @@ class AutoClipEngine:
         tracker = AdaptiveLoudnessTracker(float(self.ac.get("audio_spike_threshold_db", -6.0)), hold_chunks=needed_chunks)
         heard = False
 
-        # The helper on macOS ends when its input closes, so it can never be left behind.
-        feed = subprocess.PIPE if sysinfo.IS_MACOS else subprocess.DEVNULL
+        # The helpers on macOS and Windows end when their input closes, so they can never be left behind.
+        feed = subprocess.PIPE if sysinfo.IS_MACOS or sysinfo.IS_WINDOWS else subprocess.DEVNULL
         try:
             proc = subprocess.Popen(
                 cmd, stdin=feed, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **sysinfo.no_window_kwargs()

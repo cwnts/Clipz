@@ -190,7 +190,7 @@ class CaptureThroughTheHelper(PretendMac):
         with (
             mock.patch.dict(os.environ, FAKE_EXIT="1"),
             mock.patch.object(ffbuffer, "_video_input", lambda method, cfg: test_picture if method == "avfoundation" else real(method, cfg)),
-            mock.patch.object(ffbuffer, "_audio_inputs", return_value=([], 0)),
+            mock.patch.object(ffbuffer, "sound_inputs", return_value=[]),
         ):
             buffer.start()
         self.assertEqual(buffer.method, "avfoundation")

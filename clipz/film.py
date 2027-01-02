@@ -20,7 +20,7 @@ _PEAKS_PER_SECOND = 50
 _MOST_PEAKS = 6000
 
 
-def _finish(process: subprocess.Popen[bytes], cancel: threading.Event | None, limit: float = 90.0) -> bool:
+def finish(process: subprocess.Popen[bytes], cancel: threading.Event | None, limit: float = 90.0) -> bool:
     """Wait for ffmpeg, but not longer than somebody is interested in the result."""
     deadline = time.monotonic() + limit
     while True:
@@ -60,7 +60,7 @@ def picture_strip(path: Path, duration: float, cancel: threading.Event | None = 
         command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         **sysinfo.no_window_kwargs(),
     )  # fmt: skip
-    if _finish(process, cancel) and half_done.is_file() and half_done.stat().st_size > 0:
+    if finish(process, cancel) and half_done.is_file() and half_done.stat().st_size > 0:
         half_done.replace(target)
         return target
     half_done.unlink(missing_ok=True)

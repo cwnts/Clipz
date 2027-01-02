@@ -182,7 +182,7 @@ def _marshal_one(buf: bytearray, single_type: str, value: Any, base_offset: int 
     elif ch == "d":
         buf.extend(struct.pack("<d", float(value)))
     elif ch in ("s", "o"):
-        encoded = str(value).encode("utf-8")
+        encoded = str(value).encode("utf-8", errors="replace")
         buf.extend(struct.pack("<I", len(encoded)))
         buf.extend(encoded)
         buf.append(0)
@@ -241,6 +241,17 @@ def marshal_body(signature: str, args: list[Any] | tuple[Any, ...], *, base_offs
 # ------------------------------------------------------------------ unmarshaling
 
 
+#: What decoding something that is not valid DBus can raise.
+_MALFORMED = (ValueError, TypeError, IndexError, struct.error, RecursionError)
+_LONGEST_MESSAGE = 128 * 1024 * 1024  # as the DBus specification has it
+
+
+def _text(data: bytes | memoryview, pos: int, length: int) -> bytes:
+    if pos + length >= len(data) or data[pos + length] != 0:
+        raise ValueError("DBus string does not end where it says")
+    return bytes(data[pos : pos + length])
+
+
 def _unmarshal_one(data: bytes | memoryview, pos: int, single_type: str, endian: str = "<") -> tuple[Any, int]:
     pos = _align_pos(pos, alignment_of(single_type))
     ch = single_type[0]
@@ -258,7 +269,7 @@ def _unmarshal_one(data: bytes | memoryview, pos: int, single_type: str, endian:
     if ch == "i":
         (val,) = struct.unpack_from(f"{endian}i", data, pos)
         return val, pos + 4
-    if ch == "u":
+    if ch in ("u", "h"):  # h: the number of a file descriptor that came along, which nothing here needs
         (val,) = struct.unpack_from(f"{endian}I", data, pos)
         return val, pos + 4
     if ch == "x":
@@ -273,13 +284,13 @@ def _unmarshal_one(data: bytes | memoryview, pos: int, single_type: str, endian:
     if ch in ("s", "o"):
         (length,) = struct.unpack_from(f"{endian}I", data, pos)
         pos += 4
-        raw = bytes(data[pos : pos + length]).decode("utf-8", errors="replace")
+        raw = _text(data, pos, length).decode("utf-8", errors="replace")
         text = ObjectPath(raw) if ch == "o" else raw
         return text, pos + length + 1
     if ch == "g":
         length = data[pos]
         pos += 1
-        raw = bytes(data[pos : pos + length]).decode("ascii", errors="replace")
+        raw = _text(data, pos, length).decode("ascii", errors="replace")
         return Signature(raw), pos + length + 1
     if ch == "v":
         var_sig, pos = _unmarshal_one(data, pos, "g", endian)
@@ -291,6 +302,8 @@ def _unmarshal_one(data: bytes | memoryview, pos: int, single_type: str, endian:
         pos += 4
         pos = _align_pos(pos, alignment_of(elem_type))
         end = pos + byte_len
+        if end > len(data):
+            raise ValueError("DBus array reaches past the end of its message")
         if elem_type.startswith("{"):
             key_sig, val_sig = split_signatures(elem_type[1:-1])
             out_dict: dict[Any, Any] = {}
@@ -299,11 +312,15 @@ def _unmarshal_one(data: bytes | memoryview, pos: int, single_type: str, endian:
                 k, pos = _unmarshal_one(data, pos, key_sig, endian)
                 v, pos = _unmarshal_one(data, pos, val_sig, endian)
                 out_dict[k] = v
+            if pos != end:
+                raise ValueError("DBus array is longer than it says")
             return out_dict, end
         out_list: list[Any] = []
         while pos < end:
             item, pos = _unmarshal_one(data, pos, elem_type, endian)
             out_list.append(item)
+        if pos != end:
+            raise ValueError("DBus array is longer than it says")
         return out_list, end
     if ch == "(":
         member_types = split_signatures(single_type[1:-1])
@@ -386,6 +403,8 @@ def read_message(sock: socket.socket) -> DBusMessage | None:
         return None
     endian = "<" if prefix[0] == ord("l") else ">"
     _, msg_type, flags, _version, body_len, serial, fields_len = struct.unpack(f"{endian}BBBBIII", prefix)
+    if fields_len + body_len > _LONGEST_MESSAGE:
+        raise ValueError("DBus message is too long")
     pad_len = (8 - ((16 + fields_len) % 8)) % 8
     rest = _recv_exact(sock, fields_len + pad_len + body_len)
     if rest is None:
@@ -414,7 +433,15 @@ def read_message(sock: socket.socket) -> DBusMessage | None:
 
     if body_len and msg.signature:
         body = rest[fields_len + pad_len :]
-        msg.args = unmarshal_body(msg.signature, body, endian=endian)
+        try:
+            msg.args = unmarshal_body(msg.signature, body, endian=endian)
+        except _MALFORMED as exc:  # the next message is fine again, only this one cannot be used
+            msg.args = [str(exc)]
+            msg.error_name = "org.freedesktop.DBus.Error.InconsistentMessage"
+            if msg.msg_type == MSG_METHOD_RETURN:
+                msg.msg_type = MSG_ERROR
+            elif msg.msg_type == MSG_SIGNAL:
+                msg.msg_type = 0  # nobody handles it
     return msg
 
 
@@ -452,8 +479,12 @@ class SessionBus:
         target = _resolve_session_bus_socket()
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.settimeout(timeout)
-        self._sock.connect(target)
-        self._authenticate()
+        try:
+            self._sock.connect(target)
+            self._authenticate()
+        except (DBusError, OSError):
+            self._sock.close()
+            raise
         self._sock.settimeout(None)
 
         self._write_lock = threading.Lock()
@@ -487,30 +518,41 @@ class SessionBus:
             self._serial += 1
             return self._serial
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
     def _read_loop(self) -> None:
-        while not self._closed:
-            msg = read_message(self._sock)
-            if msg is None:
-                break
-            if msg.msg_type in (MSG_METHOD_RETURN, MSG_ERROR) and msg.reply_serial:
-                with self._state_lock:
-                    waiter = self._pending.pop(msg.reply_serial, None)
-                if waiter is not None:
-                    waiter[1].append(msg)
-                    waiter[0].set()
-            elif msg.msg_type == MSG_SIGNAL:
-                with self._state_lock:
-                    handlers = list(self._signal_handlers)
-                for handler in handlers:
-                    try:
-                        handler(msg)
-                    except Exception:  # noqa: BLE001
-                        pass
-        with self._state_lock:
-            self._closed = True
-            for ev, _box in self._pending.values():
-                ev.set()
-            self._pending.clear()
+        try:
+            while not self._closed:
+                msg = read_message(self._sock)
+                if msg is None:
+                    break
+                self._deliver(msg)
+        except _MALFORMED:
+            pass  # a broken header: nobody knows where the next message begins
+        finally:
+            self.close()
+            with self._state_lock:
+                for ev, _box in self._pending.values():
+                    ev.set()
+                self._pending.clear()
+
+    def _deliver(self, msg: DBusMessage) -> None:
+        if msg.msg_type in (MSG_METHOD_RETURN, MSG_ERROR) and msg.reply_serial:
+            with self._state_lock:
+                waiter = self._pending.pop(msg.reply_serial, None)
+            if waiter is not None:
+                waiter[1].append(msg)
+                waiter[0].set()
+        elif msg.msg_type == MSG_SIGNAL:
+            with self._state_lock:
+                handlers = list(self._signal_handlers)
+            for handler in handlers:
+                try:
+                    handler(msg)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def add_signal_handler(self, handler: Callable[[DBusMessage], None], match_rule: str = "") -> None:
         with self._state_lock:
@@ -531,12 +573,6 @@ class SessionBus:
         timeout: float = 5.0,
     ) -> list[Any]:
         serial = self._next_serial()
-        ev = threading.Event()
-        box: list[DBusMessage] = []
-        with self._state_lock:
-            if self._closed:
-                raise DBusError("org.freedesktop.DBus.Error.Disconnected", "DBus connection is closed")
-            self._pending[serial] = (ev, box)
         payload = build_message(
             MSG_METHOD_CALL,
             serial=serial,
@@ -547,6 +583,12 @@ class SessionBus:
             signature=signature,
             args=args,
         )
+        ev = threading.Event()
+        box: list[DBusMessage] = []
+        with self._state_lock:
+            if self._closed:
+                raise DBusError("org.freedesktop.DBus.Error.Disconnected", "DBus connection is closed")
+            self._pending[serial] = (ev, box)
         try:
             with self._write_lock:
                 self._sock.sendall(payload)

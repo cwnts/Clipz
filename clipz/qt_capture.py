@@ -16,6 +16,9 @@ import time
 from typing import Any
 
 from . import sysinfo
+from .config import recorded_fps
+
+NO_SCREEN = 77  # exit code: the desktop gave no picture, most likely because the user said no
 
 
 def helper_executable() -> list[str]:
@@ -55,7 +58,7 @@ def _target_dimensions(resolution: str) -> tuple[int, int]:
 def build_capture_command(cfg: dict[str, Any]) -> list[str]:
     """Command line for the self-contained Qt screen capture streamer."""
     rec = cfg.get("recorder", {})
-    fps = max(1, min(120, int(rec.get("fps", 60))))
+    fps = max(1, min(120, recorded_fps(rec)))
     w, h = _target_dimensions(str(rec.get("resolution", "0x0")))
     return [*helper_executable(), "--fps", str(fps), "--size", f"{w}x{h}"]
 
@@ -63,9 +66,12 @@ def build_capture_command(cfg: dict[str, Any]) -> list[str]:
 def ffmpeg_input_args(cfg: dict[str, Any]) -> list[str]:
     """FFmpeg input arguments reading the raw RGBA stream produced by build_capture_command(cfg)."""
     rec = cfg.get("recorder", {})
-    fps = max(1, min(120, int(rec.get("fps", 60))))
+    fps = max(1, min(120, recorded_fps(rec)))
     w, h = _target_dimensions(str(rec.get("resolution", "0x0")))
     return [
+        # Frames are late when the computer is busy. Their real time keeps the picture together with the sound.
+        "-use_wallclock_as_timestamps",
+        "1",
         "-f",
         "rawvideo",
         "-pixel_format",
@@ -122,10 +128,17 @@ def run_capture_helper(argv: list[str] | None = None) -> int:
             img = img.scaled(
                 width,
                 height,
-                QtCore.Qt.AspectRatioMode.IgnoreAspectRatio,
+                QtCore.Qt.AspectRatioMode.KeepAspectRatio,
                 QtCore.Qt.TransformationMode.FastTransformation,
             )
-        if img.format() != QtGui.QImage.Format.Format_RGBA8888:
+        if img.width() != width or img.height() != height:  # black bars instead of a distorted picture
+            whole = QtGui.QImage(width, height, QtGui.QImage.Format.Format_RGBA8888)
+            whole.fill(QtCore.Qt.GlobalColor.black)
+            painter = QtGui.QPainter(whole)
+            painter.drawImage((width - img.width()) // 2, (height - img.height()) // 2, img)
+            painter.end()
+            img = whole
+        elif img.format() != QtGui.QImage.Format.Format_RGBA8888:
             img = img.convertToFormat(QtGui.QImage.Format.Format_RGBA8888)
         ptr = img.constBits()
         if ptr is None:
@@ -146,7 +159,8 @@ def run_capture_helper(argv: list[str] | None = None) -> int:
 
     def watch_stdin() -> None:
         try:
-            while sys.stdin.buffer.read(256):
+            # Not sys.stdin.buffer: Python aborts when it ends while a thread holds that lock.
+            while os.read(0, 256):
                 pass
         except OSError:
             pass
@@ -154,24 +168,18 @@ def run_capture_helper(argv: list[str] | None = None) -> int:
         QtCore.QMetaObject.invokeMethod(app, "quit", QtCore.Qt.ConnectionType.QueuedConnection)
 
     def writer_loop() -> None:
-        out = sys.stdout.buffer
         interval = 1.0 / fps
         next_tick = time.monotonic()
         while not stopping.is_set():
             with latest_lock:
-                payload = latest_bytes[0] if latest_bytes else None
-            if payload is not None:
-                try:
-                    out.write(payload)
-                    out.flush()
-                except BrokenPipeError:
-                    stopping.set()
-                    QtCore.QMetaObject.invokeMethod(app, "quit", QtCore.Qt.ConnectionType.QueuedConnection)
-                    return
-                except OSError:
-                    stopping.set()
-                    QtCore.QMetaObject.invokeMethod(app, "quit", QtCore.Qt.ConnectionType.QueuedConnection)
-                    return
+                payload = memoryview(latest_bytes[0] if latest_bytes else b"")
+            try:
+                while payload:
+                    payload = payload[os.write(1, payload) :]
+            except OSError:  # nobody reads any more
+                stopping.set()
+                QtCore.QMetaObject.invokeMethod(app, "quit", QtCore.Qt.ConnectionType.QueuedConnection)
+                return
             next_tick += interval
             sleep_for = next_tick - time.monotonic()
             if sleep_for > 0:
@@ -180,13 +188,14 @@ def run_capture_helper(argv: list[str] | None = None) -> int:
                 next_tick = time.monotonic()
 
     sink.videoFrameChanged.connect(on_frame)
-    capture.errorOccurred.connect(
-        lambda _err, msg: (
-            sys.stderr.write(f"clipz-qt-capture: {msg}\n"),
-            stopping.set(),
-            app.exit(1),
-        )
-    )
+
+    def on_error(_error: object, message: str) -> None:
+        sys.stderr.write(f"clipz-qt-capture: {message}\n")
+        stopping.set()
+        # Starting the capture can already fail, before there is an event loop to leave.
+        QtCore.QTimer.singleShot(0, lambda: app.exit(NO_SCREEN))
+
+    capture.errorOccurred.connect(on_error)
     threading.Thread(target=watch_stdin, daemon=True, name="clipz-qtcap-stdin").start()
     threading.Thread(target=writer_loop, daemon=True, name="clipz-qtcap-out").start()
     capture.start()

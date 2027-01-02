@@ -237,6 +237,8 @@ def _ways(cfg: dict[str, Any]) -> list[tuple[list[str], list[str], list[str]]]:
     }}
     ways: list[tuple[list[str], list[str], list[str]]] = []
     for method in ffbuffer.capture_methods(cfg):
+        if method == "qt_wayland":
+            continue  # a second capture would ask the user again which screen to share
         if method == "screencapturekit":
             ways.append((ffbuffer.build_helper_command(calm), [*piped, "-f", "matroska", "-i", "pipe:0"], []))
         else:
@@ -270,6 +272,8 @@ class Listener(Source):
                 except ValueError as exc:
                     self.problem = missing = str(exc)
             ways = _ways(cfg) if cues else []
+            if cues and not ways:
+                self.problem = "To look for pictures on this desktop, Clipz needs gpu-screen-recorder."
             while ways and not self.stopping.is_set():
                 capture, source, filters = ways[0]
                 search = _ffmpeg(["-t", str(_SLICE), *source], filters, chains)

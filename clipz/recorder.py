@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import macos, sysinfo
-from .config import cache_dir, expand_path, runtime_dir
+from .config import cache_dir, expand_path, recorded_fps, runtime_dir
 from .db import ClipDatabase
 from .detector import detect_active_context
 from .games import canonical_game
@@ -57,13 +57,14 @@ def build_gsr_command(
     staging_dir.mkdir(parents=True, exist_ok=True)
 
     target = str(rec.get("capture_target", "screen"))
-    fps = int(rec.get("fps", 60))
+    fps = recorded_fps(rec)
     container = str(rec.get("container", "mp4"))
     codec = str(rec.get("codec", "h264"))
-    eco = rec.get("gpu_eco_mode") == "eco"
+    eco_mode = str(rec.get("gpu_eco_mode", "auto"))
+    eco = eco_mode == "eco"
     if codec == "auto":
-        codec = "hevc" if eco else "h264"
-    bitrate_mode = str(rec.get("bitrate_mode", "auto" if eco else "cbr"))
+        codec = "h264"  # HEVC keeps the encoder busier, and fewer programs play it
+    bitrate_mode = str(rec.get("bitrate_mode", "cbr"))
     if bitrate_mode == "auto":
         bitrate_mode = "qp"
     quality = str(rec.get("quality", "20000"))
@@ -110,6 +111,9 @@ def build_gsr_command(
 
     if target == "portal" and rec.get("restore_portal_session", True):
         cmd.extend(["-restore-portal-session", "yes"])
+
+    # A picture that did not change is not encoded again, which makes menus and the desktop almost free.
+    cmd.extend(["-tune", "quality"] if eco_mode == "quality" else ["-fm", "content"])
 
     if eco or rec.get("low_power_amd", False):
         cmd.extend(["-low-power", "yes"])
@@ -459,12 +463,14 @@ class ReplayDaemon:
 
     warning = ""
     stopped_by_user = False
+    waiting = False
 
     def __init__(self, cfg: dict[str, Any]) -> None:
         self.cfg = cfg
         self.proc: subprocess.Popen[bytes] | None = None
         self.staging_dir = expand_path(str(cfg.get("general", {}).get("staging_dir", "")))
         self._hold = self._holds = clip_seconds(cfg)  # how many seconds are wanted, and how many it was started with
+        self.sounds = [str(track) for track in cfg.get("recorder", {}).get("audio_tracks", []) if str(track).strip()]
 
     def is_running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
@@ -516,6 +522,16 @@ class ReplayDaemon:
             )
         self._holds = self._hold
         cmd = build_gsr_command(self.cfg, self.staging_dir, resolve_hook_script(), hold=self._holds)
+        try:
+            return self._launch(cmd)
+        except RuntimeError:
+            # Older versions follow the content only on X11 and through the portal, which would ask the user again.
+            if "-fm" not in cmd or cmd[cmd.index("-w") + 1] == "portal":
+                raise
+            at = cmd.index("-fm")
+            return self._launch([*cmd[:at], *cmd[at + 2 :]])
+
+    def _launch(self, cmd: list[str]) -> int:
         log_file = recorder_log_path()
         if log_file.is_file() and log_file.stat().st_size > 512 * 1024:
             log_file.write_text("", encoding="utf-8")

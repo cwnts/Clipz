@@ -19,6 +19,7 @@ from typing import Any
 from . import macos, sysinfo
 from .config import cache_dir
 from .db import ClipDatabase
+from .film import finish
 
 
 _SAMPLE_SIZE = (48, 27)
@@ -73,7 +74,7 @@ def notify(title: str, body: str, *, enabled: bool = True) -> None:
             timeout=2.0,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError):
         pass
 
 
@@ -199,7 +200,9 @@ def generate_thumbnail(filepath: Path, output_path: Path | None = None, at_sec: 
     return None
 
 
-def _sample_frames(filepath: Path, duration: float, count: int = 14) -> list[tuple[float, bytes]]:
+def _sample_frames(
+    filepath: Path, duration: float, count: int = 14, cancel: threading.Event | None = None
+) -> list[tuple[float, bytes]]:
     """Tiny RGB stills spread over the clip. Only keyframes are decoded, so even a long clip takes a moment."""
     width, height = _SAMPLE_SIZE
     cmd = [
@@ -208,20 +211,23 @@ def _sample_frames(filepath: Path, duration: float, count: int = 14) -> list[tup
     ]  # fmt: skip
     cmd, extra = sysinfo.background_command(cmd)
     try:
-        res = subprocess.run(
-            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=45.0, check=False, **extra
-        )
-    except (OSError, subprocess.SubprocessError):
+        with tempfile.TemporaryFile() as pictures:
+            finish(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=pictures, stderr=subprocess.DEVNULL, **extra), cancel, 45.0)
+            if cancel is not None and cancel.is_set():
+                return []
+            pictures.seek(0)
+            data = pictures.read()
+    except OSError:
         return []
     size = width * height * 3
     step = duration / count
-    return [(i * step, res.stdout[i * size : (i + 1) * size]) for i in range(len(res.stdout) // size)]
+    return [(i * step, data[i * size : (i + 1) * size]) for i in range(len(data) // size)]
 
 
 _ACTION_HZ = 4  # quarter-second bins for both the microphone/game mix and the picture
 
 
-def _audio_surges(filepath: Path, tracks: int) -> list[float]:
+def _audio_surges(filepath: Path, tracks: int, cancel: threading.Event | None = None) -> list[float]:
     """Rises in RMS over the preceding two seconds. Keep decoded PCM out of the Python heap."""
     mix = ["-map", "0:a:0"]
     if tracks > 1:
@@ -234,7 +240,8 @@ def _audio_surges(filepath: Path, tracks: int) -> list[float]:
     levels: list[float] = []
     try:
         with tempfile.TemporaryFile() as pcm:
-            subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=pcm, stderr=subprocess.DEVNULL, timeout=60, check=True, **extra)
+            if not finish(subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=pcm, stderr=subprocess.DEVNULL, **extra), cancel, 60.0):
+                return []
             pcm.seek(0)
             while chunk := pcm.read(2 * 8000 // _ACTION_HZ):
                 samples = struct.unpack(f"<{len(chunk) // 2}h", chunk)
@@ -243,12 +250,14 @@ def _audio_surges(filepath: Path, tracks: int) -> list[float]:
                 floor = statistics.median(levels[-2 * _ACTION_HZ:]) if levels else level
                 surges.append(max(0.0, level - floor - 3.0))
                 levels.append(level)
-    except (OSError, subprocess.SubprocessError):
+    except OSError:
         return []
     return surges
 
 
-def detect_action_moments(filepath: Path, max_moments: int = 3) -> list[tuple[float, str]]:
+def detect_action_moments(
+    filepath: Path, max_moments: int = 3, *, cancel: threading.Event | None = None
+) -> list[tuple[float, str]]:
     """Find separated peaks of action, even with only sound or only a picture."""
     if max_moments <= 0:
         return []
@@ -259,12 +268,12 @@ def detect_action_moments(filepath: Path, max_moments: int = 3) -> list[tuple[fl
     duration = media.duration_sec
     if not math.isfinite(duration) or duration <= 0:
         return []
-    audio = _audio_surges(filepath, media.audio_tracks) if media.audio_tracks else []
+    audio = _audio_surges(filepath, media.audio_tracks, cancel) if media.audio_tracks else []
     motion: dict[int, float] = {}
     previous = b""
     contrast = 0.0
-    if media.width:
-        for at, frame in _sample_frames(filepath, duration, min(600, math.ceil(duration * _ACTION_HZ))):
+    if media.width and not (cancel is not None and cancel.is_set()):
+        for at, frame in _sample_frames(filepath, duration, min(600, math.ceil(duration * _ACTION_HZ)), cancel):
             if not frame:
                 continue
             spread = statistics.pstdev(frame)
@@ -320,12 +329,14 @@ def _still_score(frame: bytes) -> float:
     return colour + 0.55 * contrast + 0.12 * min(mean_luma, 120.0) - 170 * max(0.0, dark - 0.12) - 130 * max(0.0, blown - 0.2)
 
 
-def pick_still_time(filepath: Path, duration: float, key_moment: float) -> float:
+def pick_still_time(
+    filepath: Path, duration: float, key_moment: float, cancel: threading.Event | None = None
+) -> float:
     """The moment that makes the best picture of a clip: a good-looking frame, ideally close to the action."""
     if duration <= 0:
         return 0.0
     best, best_score = min(max(0.0, key_moment), max(0.0, duration - 0.2)), float("-inf")
-    for at, frame in _sample_frames(filepath, duration):
+    for at, frame in _sample_frames(filepath, duration, cancel=cancel):
         if at < min(1.0, duration * 0.05):
             continue
         closeness = 1.0 - min(1.0, abs(at - key_moment) / max(6.0, duration * 0.5))

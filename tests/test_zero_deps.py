@@ -392,7 +392,7 @@ class TestZeroDepHelpers(unittest.TestCase):
         self.assertEqual(parsed.command, "smart-trim")
         self.assertEqual(parsed.max_moments, 2)
 
-    def test_bundled_tools_adds_shared_ffmpeg_lib_dir_and_gpu_summary_caches(self) -> None:
+    def test_bundled_ffmpeg_is_found_without_touching_the_libraries_of_others(self) -> None:
         with tempfile.TemporaryDirectory(prefix="clipz_bundle_") as tmp:
             root = Path(tmp)
             ff_bin = root / "ffmpeg" / "bin"
@@ -404,12 +404,11 @@ class TestZeroDepHelpers(unittest.TestCase):
             exe.chmod(0o755)
             with (
                 mock.patch.object(sysinfo, "install_dir", return_value=root),
-                mock.patch.dict(os.environ, {"PATH": "/usr/bin", "LD_LIBRARY_PATH": ""}),
+                mock.patch.dict(os.environ, {"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/keep"}),
             ):
                 sysinfo.setup_bundled_tools()
                 self.assertTrue(os.environ["PATH"].startswith(str(ff_bin)))
-                if sysinfo.IS_LINUX:
-                    self.assertIn(str(ff_lib), os.environ.get("LD_LIBRARY_PATH", ""))
+                self.assertEqual(os.environ["LD_LIBRARY_PATH"], "/keep")
 
         info = sysinfo.gpu_summary(max_age_sec=0.0)
         self.assertIsInstance(info, dict)

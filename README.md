@@ -35,7 +35,7 @@ administrator rights.
 
 - **Game sound:** Clipz records what you hear automatically through Windows WASAPI loopback — no *Stereo Mix* or virtual
   audio driver is needed. You can also choose a specific loopback device under Settings, Recording.
-- **Microphone:** choose it under Settings, Recording.
+- **Microphone:** to have your voice in your clips, choose your microphone under Settings, Recording.
 - **Picture:** Clipz records the first screen. Set your game to borderless or windowed mode. If clips come out black,
   change "Screen capture" to "Compatible" under Settings, Recording.
 
@@ -76,14 +76,15 @@ To keep the replay buffer running even without the app, run `systemctl --user en
 
 ## Recording and GPU Eco mode
 
-The replay buffer turns on when Clipz opens. It records 60 frames per second at the resolution of your screen, with game
+The replay buffer turns on when Clipz opens. It records up to 60 frames per second at the resolution of your screen, with game
 sound and microphone on separate tracks.
 
 - **Game-only Eco switch:** open the status panel at the top left (or Settings, Recording) and turn on **Game-only Eco**
   so the graphics card rests at 0% on the desktop until you launch a game.
-- **GPU Eco mode:** under Settings, Recording, **GPU Eco mode** adapts hardware HEVC/H.264 variable-bitrate encoding so
-  menus and quiet scenes use up to 97% less memory bandwidth while keeping action crystal clear. While a game is in front,
-  the Clipz window automatically pauses background previews and releases preview video memory.
+- **GPU Eco mode:** under Settings, Recording. On Linux, **Automatic** only encodes a picture when the screen has
+  changed, so menus and quiet scenes cost the graphics card next to nothing. **Maximum GPU savings** also records at most
+  30 frames per second, on every system. While a game is in front, the Clipz window pauses its previews and frees their
+  video memory.
 
 ## Your clips and command palette
 

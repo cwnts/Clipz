@@ -4,12 +4,14 @@
 //
 // Commands:
 //   clipz-win-audio status                   -> JSON {"loopback":true,"speaker":"...","microphone":"..."}
-//   clipz-win-audio loopback [--rate 48000]  -> 16-bit stereo PCM (s16le) of default speaker output on stdout
+//   clipz-win-audio loopback [--rate 48000]  -> 16-bit stereo PCM (s16le) of default speaker output on stdout.
+//       Silence while nothing plays or no speaker is connected. Follows the default device when it changes.
 //   clipz-win-audio mic [--rate 16000] [--channels 1] -> 16-bit PCM of default microphone on stdout
 //
 // Exits cleanly when stdin closes or stdout pipe breaks, so it never outlives Clipz.
 
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -40,7 +42,8 @@ namespace ClipzWinAudio
         public uint pid;
     }
 
-    [StructLayout(LayoutKind.Explicit)]
+    // 24 bytes on 64-bit Windows. Anything smaller lets GetValue write past the end.
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
     internal struct PROPVARIANT
     {
         [FieldOffset(0)] public ushort vt;
@@ -53,50 +56,50 @@ namespace ClipzWinAudio
     [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     internal interface IMMDeviceEnumerator
     {
-        int EnumAudioEndpoints(EDataFlow dataFlow, uint dwStateMask, out IntPtr ppDevices);
-        int GetDefaultAudioEndpoint(EDataFlow dataFlow, ERole role, out IMMDevice ppEndpoint);
+        [PreserveSig] int EnumAudioEndpoints(EDataFlow dataFlow, uint dwStateMask, out IntPtr ppDevices);
+        [PreserveSig] int GetDefaultAudioEndpoint(EDataFlow dataFlow, ERole role, out IMMDevice ppEndpoint);
     }
 
     [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     internal interface IMMDevice
     {
-        int Activate(ref Guid iid, uint dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
-        int OpenPropertyStore(uint stgmAccess, out IPropertyStore ppProperties);
-        int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
-        int GetState(out uint pdwState);
+        [PreserveSig] int Activate(ref Guid iid, uint dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+        [PreserveSig] int OpenPropertyStore(uint stgmAccess, out IPropertyStore ppProperties);
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
+        [PreserveSig] int GetState(out uint pdwState);
     }
 
     [ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     internal interface IPropertyStore
     {
-        int GetCount(out uint cProps);
-        int GetAt(uint iProp, out PROPERTYKEY pkey);
-        int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);
+        [PreserveSig] int GetCount(out uint cProps);
+        [PreserveSig] int GetAt(uint iProp, out PROPERTYKEY pkey);
+        [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);
     }
 
     [ComImport, Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     internal interface IAudioClient
     {
-        int Initialize(AUDCLNT_SHAREMODE ShareMode, uint StreamFlags, long hnsBufferDuration, long hnsPeriodicity, ref WAVEFORMATEX pFormat, IntPtr AudioSessionGuid);
-        int GetBufferSize(out uint pNumBufferFrames);
-        int GetStreamLatency(out long phnsLatency);
-        int GetCurrentPadding(out uint pNumPaddingFrames);
-        int IsFormatSupported(AUDCLNT_SHAREMODE ShareMode, ref WAVEFORMATEX pFormat, IntPtr ppClosestMatch);
-        int GetMixFormat(out IntPtr ppDeviceFormat);
-        int GetDevicePeriod(out long phnsDefaultDevicePeriod, out long phnsMinimumDevicePeriod);
-        int Start();
-        int Stop();
-        int Reset();
-        int SetEventHandle(IntPtr eventHandle);
-        int GetService(ref Guid riid, [MarshalAs(UnmanagedType.IUnknown)] out object ppv);
+        [PreserveSig] int Initialize(AUDCLNT_SHAREMODE ShareMode, uint StreamFlags, long hnsBufferDuration, long hnsPeriodicity, ref WAVEFORMATEX pFormat, IntPtr AudioSessionGuid);
+        [PreserveSig] int GetBufferSize(out uint pNumBufferFrames);
+        [PreserveSig] int GetStreamLatency(out long phnsLatency);
+        [PreserveSig] int GetCurrentPadding(out uint pNumPaddingFrames);
+        [PreserveSig] int IsFormatSupported(AUDCLNT_SHAREMODE ShareMode, ref WAVEFORMATEX pFormat, IntPtr ppClosestMatch);
+        [PreserveSig] int GetMixFormat(out IntPtr ppDeviceFormat);
+        [PreserveSig] int GetDevicePeriod(out long phnsDefaultDevicePeriod, out long phnsMinimumDevicePeriod);
+        [PreserveSig] int Start();
+        [PreserveSig] int Stop();
+        [PreserveSig] int Reset();
+        [PreserveSig] int SetEventHandle(IntPtr eventHandle);
+        [PreserveSig] int GetService(ref Guid riid, [MarshalAs(UnmanagedType.IUnknown)] out object ppv);
     }
 
     [ComImport, Guid("C8ADBD64-E71E-48a0-A4DE-185C395CD317"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     internal interface IAudioCaptureClient
     {
-        int GetBuffer(out IntPtr ppData, out uint pNumFramesToRead, out uint pdwFlags, out ulong pu64DevicePosition, out ulong pu64QPCPosition);
-        int ReleaseBuffer(uint NumFramesRead);
-        int GetNextPacketSize(out uint pNumFramesInNextPacket);
+        [PreserveSig] int GetBuffer(out IntPtr ppData, out uint pNumFramesToRead, out uint pdwFlags, out ulong pu64DevicePosition, out ulong pu64QPCPosition);
+        [PreserveSig] int ReleaseBuffer(uint NumFramesRead);
+        [PreserveSig] int GetNextPacketSize(out uint pNumFramesInNextPacket);
     }
 
     internal static class Program
@@ -126,11 +129,13 @@ namespace ClipzWinAudio
                     pid = 14
                 };
                 PROPVARIANT pv;
-                if (store.GetValue(ref key, out pv) == 0 && pv.vt == 31 && pv.pwszVal != IntPtr.Zero)
+                if (store.GetValue(ref key, out pv) == 0)
                 {
-                    string name = Marshal.PtrToStringUni(pv.pwszVal) ?? "";
-                    PropVariantClear(ref pv);
-                    return name;
+                    try
+                    {
+                        if (pv.vt == 31 && pv.pwszVal != IntPtr.Zero) return Marshal.PtrToStringUni(pv.pwszVal) ?? "";
+                    }
+                    finally { PropVariantClear(ref pv); }
                 }
             }
             catch { }
@@ -180,81 +185,84 @@ namespace ClipzWinAudio
             _stopping = true;
         }
 
-        private static int StreamAudio(bool loopback, uint rate, ushort channels)
+        private static Stream _out;
+        private static uint _rate;
+        private static int _blockAlign;
+        private static long _framesWritten;
+        private static readonly Stopwatch _clock = new Stopwatch();
+
+        private static int Fail(string step, int hr)
         {
-            var enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
-            IMMDevice device = TryGetDefault(enumerator, loopback ? EDataFlow.eRender : EDataFlow.eCapture);
-            if (device == null)
-            {
-                Console.Error.WriteLine("clipz-win-audio: no audio endpoint available");
-                return 1;
-            }
+            Console.Error.WriteLine("clipz-win-audio: " + step + " failed 0x" + hr.ToString("X8"));
+            return hr == 0 ? -1 : hr;
+        }
+
+        // Keeps the stream as long as the time that has passed, so that sound and picture stay together.
+        private static void FillWithSilence()
+        {
+            long missing = _clock.ElapsedMilliseconds * _rate / 1000 - _framesWritten;
+            if (missing <= 0) return;
+            byte[] silence = new byte[Math.Min(missing, _rate) * _blockAlign];
+            _out.Write(silence, 0, silence.Length);
+            _out.Flush();
+            _framesWritten += missing; // after a longer gap, such as standby, go on from now
+        }
+
+        private static string DefaultId(IMMDeviceEnumerator enumerator, EDataFlow flow)
+        {
+            IMMDevice device = TryGetDefault(enumerator, flow);
+            string id;
+            return device != null && device.GetId(out id) == 0 ? id : "";
+        }
+
+        // Streams one device until it goes away, another one becomes the default, or Clipz is done. 0 means: go on with the next.
+        private static int StreamDevice(IMMDeviceEnumerator enumerator, bool loopback, ushort channels)
+        {
+            EDataFlow flow = loopback ? EDataFlow.eRender : EDataFlow.eCapture;
+            IMMDevice device = TryGetDefault(enumerator, flow);
+            if (device == null) return -1;
+            string id;
+            if (device.GetId(out id) != 0) id = "";
 
             Guid iidAudioClient = typeof(IAudioClient).GUID;
             object clientObj;
             int hr = device.Activate(ref iidAudioClient, CLSCTX_ALL, IntPtr.Zero, out clientObj);
-            if (hr != 0 || clientObj == null)
-            {
-                Console.Error.WriteLine("clipz-win-audio: Activate failed 0x" + hr.ToString("X8"));
-                return 1;
-            }
+            if (hr != 0 || clientObj == null) return Fail("Activate", hr);
             IAudioClient client = (IAudioClient)clientObj;
-
-            ushort blockAlign = (ushort)(channels * 2);
-            WAVEFORMATEX fmt = new WAVEFORMATEX
-            {
-                wFormatTag = 1, // WAVE_FORMAT_PCM
-                nChannels = channels,
-                nSamplesPerSec = rate,
-                wBitsPerSample = 16,
-                nBlockAlign = blockAlign,
-                nAvgBytesPerSec = rate * blockAlign,
-                cbSize = 0
-            };
-
-            uint flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            if (loopback) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
-
-            // 100ms buffer (1,000,000 * 100ns units)
-            hr = client.Initialize(AUDCLNT_SHAREMODE.SHARED, flags, 1000000, 0, ref fmt, IntPtr.Zero);
-            if (hr != 0)
-            {
-                Console.Error.WriteLine("clipz-win-audio: Initialize failed 0x" + hr.ToString("X8"));
-                return 1;
-            }
-
-            Guid iidCapture = typeof(IAudioCaptureClient).GUID;
-            object capObj;
-            hr = client.GetService(ref iidCapture, out capObj);
-            if (hr != 0 || capObj == null)
-            {
-                Console.Error.WriteLine("clipz-win-audio: GetService failed 0x" + hr.ToString("X8"));
-                return 1;
-            }
-            IAudioCaptureClient capture = (IAudioCaptureClient)capObj;
-
-            Thread watcher = new Thread(WatchStdin) { IsBackground = true };
-            watcher.Start();
-
-            Stream stdout = Console.OpenStandardOutput();
-            int tenMsBytes = (int)(rate / 100) * blockAlign;
-            byte[] silence = new byte[tenMsBytes];
-            byte[] scratch = new byte[rate * blockAlign];
-
-            hr = client.Start();
-            if (hr != 0)
-            {
-                Console.Error.WriteLine("clipz-win-audio: Start failed 0x" + hr.ToString("X8"));
-                return 1;
-            }
-
-            long lastAudioTick = Environment.TickCount;
             try
             {
+                WAVEFORMATEX fmt = new WAVEFORMATEX
+                {
+                    wFormatTag = 1, // WAVE_FORMAT_PCM
+                    nChannels = channels,
+                    nSamplesPerSec = _rate,
+                    wBitsPerSample = 16,
+                    nBlockAlign = (ushort)_blockAlign,
+                    nAvgBytesPerSec = _rate * (uint)_blockAlign,
+                    cbSize = 0
+                };
+                uint flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                if (loopback) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+
+                // 200ms buffer (2,000,000 * 100ns units)
+                hr = client.Initialize(AUDCLNT_SHAREMODE.SHARED, flags, 2000000, 0, ref fmt, IntPtr.Zero);
+                if (hr != 0) return Fail("Initialize", hr);
+
+                Guid iidCapture = typeof(IAudioCaptureClient).GUID;
+                object capObj;
+                hr = client.GetService(ref iidCapture, out capObj);
+                if (hr != 0 || capObj == null) return Fail("GetService", hr);
+                IAudioCaptureClient capture = (IAudioCaptureClient)capObj;
+
+                hr = client.Start();
+                if (hr != 0) return Fail("Start", hr);
+
+                byte[] scratch = new byte[_rate * _blockAlign];
+                long lastSound = _clock.ElapsedMilliseconds, lastLook = lastSound;
                 while (!_stopping)
                 {
                     uint packetFrames;
-                    if (capture.GetNextPacketSize(out packetFrames) != 0) break;
+                    if (capture.GetNextPacketSize(out packetFrames) != 0) return 0; // unplugged
                     bool wroteAny = false;
                     while (packetFrames > 0 && !_stopping)
                     {
@@ -262,68 +270,87 @@ namespace ClipzWinAudio
                         uint numFrames;
                         uint bufFlags;
                         ulong devPos, qpcPos;
-                        if (capture.GetBuffer(out dataPtr, out numFrames, out bufFlags, out devPos, out qpcPos) != 0)
-                        {
-                            _stopping = true;
-                            break;
-                        }
-                        int byteCount = (int)(numFrames * blockAlign);
-                        if (byteCount > 0)
-                        {
-                            if ((bufFlags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || dataPtr == IntPtr.Zero)
-                            {
-                                if (scratch.Length < byteCount) scratch = new byte[byteCount];
-                                Array.Clear(scratch, 0, byteCount);
-                            }
-                            else
-                            {
-                                if (scratch.Length < byteCount) scratch = new byte[byteCount];
-                                Marshal.Copy(dataPtr, scratch, 0, byteCount);
-                            }
-                            capture.ReleaseBuffer(numFrames);
-                            stdout.Write(scratch, 0, byteCount);
-                            wroteAny = true;
-                        }
+                        if (capture.GetBuffer(out dataPtr, out numFrames, out bufFlags, out devPos, out qpcPos) != 0) return 0;
+                        int byteCount = (int)numFrames * _blockAlign;
+                        if (scratch.Length < byteCount) scratch = new byte[byteCount];
+                        if ((bufFlags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || dataPtr == IntPtr.Zero)
+                            Array.Clear(scratch, 0, byteCount);
                         else
-                        {
-                            capture.ReleaseBuffer(numFrames);
-                        }
-                        if (capture.GetNextPacketSize(out packetFrames) != 0) { _stopping = true; break; }
+                            Marshal.Copy(dataPtr, scratch, 0, byteCount);
+                        capture.ReleaseBuffer(numFrames);
+                        _out.Write(scratch, 0, byteCount);
+                        _framesWritten += numFrames;
+                        wroteAny = true;
+                        if (capture.GetNextPacketSize(out packetFrames) != 0) return 0;
                     }
 
-                    long now = Environment.TickCount;
+                    long now = _clock.ElapsedMilliseconds;
                     if (wroteAny)
                     {
-                        lastAudioTick = now;
-                        stdout.Flush();
+                        lastSound = now;
+                        _out.Flush();
                     }
-                    else if (loopback && (now - lastAudioTick) >= 10)
+                    else if (loopback && now - lastSound >= 50)
                     {
-                        // WASAPI loopback emits zero packets when speakers are idle; emit steady silence so ffmpeg timestamps never stall.
-                        int catchUpTicks = Math.Min(5, (int)((now - lastAudioTick) / 10));
-                        for (int i = 0; i < catchUpTicks; i++)
-                        {
-                            stdout.Write(silence, 0, silence.Length);
-                        }
-                        stdout.Flush();
-                        lastAudioTick += catchUpTicks * 10;
+                        FillWithSilence(); // WASAPI sends nothing at all while nothing plays
+                    }
+                    if (now - lastLook >= 2000)
+                    {
+                        lastLook = now;
+                        if (DefaultId(enumerator, flow) != id) return 0;
                     }
                     Thread.Sleep(5);
+                }
+                return 0;
+            }
+            finally
+            {
+                client.Stop();
+                Marshal.ReleaseComObject(clientObj);
+            }
+        }
+
+        private static int StreamAudio(bool loopback, uint rate, ushort channels)
+        {
+            var enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
+            if (!loopback && TryGetDefault(enumerator, EDataFlow.eCapture) == null)
+            {
+                Console.Error.WriteLine("clipz-win-audio: no microphone available");
+                return 1;
+            }
+            Thread watcher = new Thread(WatchStdin) { IsBackground = true };
+            watcher.Start();
+            _out = Console.OpenStandardOutput();
+            _rate = rate;
+            _blockAlign = channels * 2;
+            _clock.Start();
+            try
+            {
+                while (!_stopping)
+                {
+                    if (StreamDevice(enumerator, loopback, channels) == 0)
+                    {
+                        Thread.Sleep(50);
+                        continue;
+                    }
+                    if (!loopback) return 1;
+                    for (int i = 0; i < 20 && !_stopping; i++) // look for a speaker again in a second
+                    {
+                        FillWithSilence();
+                        Thread.Sleep(50);
+                    }
                 }
             }
             catch (IOException)
             {
                 // Broken pipe: consumer exited cleanly.
             }
-            finally
-            {
-                try { client.Stop(); } catch { }
-            }
             return 0;
         }
 
         public static int Main(string[] args)
         {
+            try { Console.OutputEncoding = new UTF8Encoding(false); } catch (IOException) { } // device names
             if (args.Length == 0 || args[0] == "status")
                 return PrintStatus();
 

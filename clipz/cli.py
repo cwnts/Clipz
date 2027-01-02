@@ -103,6 +103,8 @@ _HANGS_AFTER = 60.0  # seconds. No step of the daemon takes that long, not even 
 
 
 def _cmd_daemon(cfg: dict[str, Any], with_ui: bool) -> int:
+    from .ffbuffer import SharingRefused
+
     lock = DaemonLock()
     if not lock.acquire():
         print("[clipz] The Clipz recorder is already running, so there is nothing to do.", file=sys.stderr, flush=True)
@@ -145,7 +147,7 @@ def _cmd_daemon(cfg: dict[str, Any], with_ui: bool) -> int:
     last_recorder_start = 0.0
     last_detect = float("-inf")
     wants_recording = not only_when_gaming
-    paused_by_user = False  # stopped from the macOS menu bar: stay stopped until the next game or restart
+    paused_by_user = False  # stopped from the macOS menu bar, or refused on Wayland: stay stopped until the next game or restart
     longest_wait = 10.0 if sysinfo.IS_MACOS else 60.0  # Macs wake up often, and nobody waits a minute after that
     playing: RunningGame | None = None
 
@@ -153,12 +155,16 @@ def _cmd_daemon(cfg: dict[str, Any], with_ui: bool) -> int:
     trying = False  # to start the recorder: it may run already, but nobody knows yet if it stays
     came_round = time.monotonic()  # when the loop below began its last round
 
+    gpu: dict[str, Any] = {}  # read once: asking again and again keeps a laptop's second graphics card awake
+
     def _publish() -> None:
         with one_at_a_time:
             _write_the_status()
 
     def _keep_publishing() -> None:
         """Starting the recorder or setting up a game can take a while, and the app wants to know what is going on."""
+        nonlocal gpu
+        gpu = {key: value for key, value in sysinfo.gpu_summary().items() if key == "name"}
         while not quiet.wait(1.0):
             if time.monotonic() - came_round < _HANGS_AFTER:  # or else the app should notice that nothing comes any more
                 _publish()
@@ -166,7 +172,7 @@ def _cmd_daemon(cfg: dict[str, Any], with_ui: bool) -> int:
     def _write_the_status() -> None:
         game, process = playing, replay.proc if replay.is_running() and not trying else None
         if process:
-            state = "recording"
+            state = "starting" if replay.waiting else "recording"
         elif recorder_error:
             state = "error"
         elif only_when_gaming and not wants_recording:
@@ -177,7 +183,7 @@ def _cmd_daemon(cfg: dict[str, Any], with_ui: bool) -> int:
             {
                 "started_at": started_at,
                 "game": {"name": game.name, "app_id": game.app_id, "since": game.since} if game else None,
-                "gpu": sysinfo.gpu_summary(max_age_sec=8.0),
+                "gpu": gpu,
                 "recorder": {
                     "state": state,
                     "running": process is not None,
@@ -188,6 +194,7 @@ def _cmd_daemon(cfg: dict[str, Any], with_ui: bool) -> int:
                     "eco_mode": str(cfg.get("recorder", {}).get("gpu_eco_mode", "auto")),
                     "only_when_gaming": only_when_gaming,
                     "warning": replay.warning if process else "",
+                    "sound": list(replay.sounds) if process else [],
                 },
                 "autoclip": autoclip.status(),
             }
@@ -282,6 +289,9 @@ def _cmd_daemon(cfg: dict[str, Any], with_ui: bool) -> int:
                     except PermissionNeeded as exc:
                         _back_off(str(exc))
                         next_attempt = time.monotonic() + 3.0  # the user may be flipping the switch right now
+                    except SharingRefused as exc:
+                        _back_off(str(exc))
+                        paused_by_user = True
                     except RuntimeError as exc:
                         next_attempt = _back_off(str(exc))
                     else:

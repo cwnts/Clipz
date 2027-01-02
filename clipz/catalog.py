@@ -491,7 +491,7 @@ def _haystack(clip: Clip) -> str:
     return " ".join(parts).lower()
 
 
-_DURATION = re.compile(r"(>=|<=|>|<)(\d+(?:\.\d+)?)([sm])")
+_DURATION = re.compile(r"(>=|<=|>|<)(\d+(?:\.\d+)?)([sm]?)")
 _COMPARE = {">": operator.gt, "<": operator.lt, ">=": operator.ge, "<=": operator.le}
 _VIEWS = {"is:auto": "auto", "highlights": "auto", "is:manual": "manual", "is:edited": "edits"}
 
@@ -529,7 +529,7 @@ def _matches(clip: Clip, word: str, haystack: str) -> bool:
         height = int(clip.get("height") or 0)
         lines = min(height, int(clip.get("width") or height))
         return {"4k": lines >= 2160, "1440p": lines >= 1440,
-                "1080p": 1080 <= lines < 1440, "720p": 0 < lines < 1080}[word]
+                "1080p": 1080 <= lines < 1440, "720p": 720 <= lines < 1080}[word]
     return word in haystack
 
 
