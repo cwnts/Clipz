@@ -435,10 +435,26 @@ class WarThunder(GameTest):
 
 
 class Logs(GameTest):
+    def setUp(self) -> None:
+        super().setUp()
+        self.looks = 0
+        look = files.LogFile.new_lines
+
+        def counted(log: files.LogFile) -> list[str]:
+            lines = look(log)
+            self.looks += 1
+            return lines
+
+        self.patch(mock.patch.object(files.LogFile, "new_lines", counted))
+
+    def log_is_followed(self) -> None:
+        """What is written from here on is new, however slowly the source got going."""
+        self.until(lambda: self.looks >= 2)
+
     def test_source_games(self) -> None:
         self.write("tf2/tf/console.log", "Me killed Old with knife.\n")
         source = self.listen("Team Fortress 2", me="Me", folder=self.folder / "tf2" / "bin")
-        time.sleep(0.1)
+        self.log_is_followed()
         self.write("tf2/tf/console.log", "Me killed Foe with rocketlauncher. (crit)\nMe Too killed Me with bat.\n", more=True)
         self.write("tf2/tf/console.log", "Foe : Me killed him\nMe killed Foe2 with scattergun.\nMe suicided.\n", more=True)
         self.expect("kill", "death", "kill", "double", "death")
@@ -491,7 +507,7 @@ class Logs(GameTest):
         journals = "documents/Frontier Developments/Elite Dangerous"
         self.write(f"{journals}/Journal.2026-12-26T190000.01.log", '{ "timestamp":"2026-12-26T19:00:00Z", "event":"Died" }\n')
         self.listen("Elite Dangerous")
-        time.sleep(0.1)
+        self.log_is_followed()
         lines = ['{ "timestamp":"2026-12-26T20:00:00Z", "event":"PVPKill", "Victim":"Foe", "CombatRank":5 }', '{ "Died": nonsense',
                  '{ "timestamp":"2026-12-26T20:01:00Z", "event":"SendText", "Message":"Died" }',
                  '{ "timestamp":"2026-12-26T20:02:00Z", "event":"Died" }']  # fmt: skip
