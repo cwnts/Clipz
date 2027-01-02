@@ -17,8 +17,8 @@ PALETTE = {
     "bg_hover": "#2f3238",
     "control": "#2a2c32",
     "control_hover": "#363940",
-    "border": "#2c2e34",
-    "border_soft": "#212327",
+    "border": "#27292e",
+    "border_soft": "#1f2125",
     "border_strong": "#4c505a",
     "accent": "#f0384a",
     "accent_hover": "#ff5060",
@@ -242,29 +242,21 @@ QPushButton#navButton:focus {
 }
 
 QLabel#statusChip {
-    border-radius: 6px;
-    padding: 1px 8px;
+    padding: 1px 8px 1px 0;
     font-size: 12px;
     font-weight: 500;
-    background-color: $bg_elevated;
     color: $text_secondary;
 }
 
 QLabel#statusChip[state="active"] {
-    background: transparent;
-    padding-left: 0;
     color: $success;
 }
 
 QLabel#statusChip[state="pending"] {
-    background: transparent;
-    padding-left: 0;
     color: $warning;
 }
 
 QLabel#statusChip[state="conflict"], QLabel#statusChip[state="error"] {
-    background: transparent;
-    padding-left: 0;
     color: $accent_text;
 }
 
@@ -367,17 +359,18 @@ QPushButton[round="true"]:focus {
 }
 
 QPushButton#chip {
-    background-color: transparent;
+    background-color: $bg_surface;
     color: $text_secondary;
-    border: 1px solid $border;
+    border: 1px solid $bg_surface;
     border-radius: 17px;
     padding: 6px 14px;
     font-weight: 500;
 }
 
 QPushButton#chip:hover {
+    background-color: $bg_elevated;
+    border: 1px solid $bg_elevated;
     color: $text_primary;
-    border: 1px solid $border_strong;
 }
 
 QPushButton#chip:checked {
@@ -464,6 +457,20 @@ QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabl
     border-color: $border_soft;
 }
 
+QComboBox[quiet="true"] {
+    background-color: $bg_surface;
+    border: 1px solid $bg_surface;
+}
+
+QComboBox[quiet="true"]:hover {
+    background-color: $bg_elevated;
+    border: 1px solid $bg_elevated;
+}
+
+QComboBox[quiet="true"]:focus {
+    border: 1px solid #ffffff;
+}
+
 QLineEdit[search="true"] {
     background-color: $bg_base;
     border: 1px solid $border;
@@ -481,7 +488,7 @@ QKeySequenceEdit {
 QKeySequenceEdit QLineEdit {
     border: none;
     background: transparent;
-    padding: 7px 2px;
+    padding: 7px 8px;
 }
 
 QSpinBox, QDoubleSpinBox {
@@ -788,7 +795,7 @@ QLabel#toastText {
 /* ---------- Diagnostics ---------- */
 
 QPlainTextEdit#console {
-    background-color: #000000;
+    background-color: $bg_surface;
     border: 1px solid $border_soft;
     border-radius: 12px;
     padding: 12px;

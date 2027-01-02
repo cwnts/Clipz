@@ -83,10 +83,10 @@ class Feature(QtWidgets.QWidget):
 
         self.play = QtWidgets.QPushButton("Play", self)
         self.play.setProperty("play", "true")
-        self.play.setIcon(icons.icon("play", PALETTE["bg_base"], 18))
+        self.play.setIcon(icons.icon("play", PALETTE["bg_base"], 18, gap=3))
         self.trim = QtWidgets.QPushButton("Trim", self)
         self.trim.setProperty("glass", "true")
-        self.trim.setIcon(icons.icon("scissors", "#ffffff", 18))
+        self.trim.setIcon(icons.icon("scissors", "#ffffff", 18, gap=3))
         self.star = QtWidgets.QPushButton(self)
         self.star.setProperty("glass", "true")
         self.sound = QtWidgets.QPushButton(self)
@@ -96,6 +96,7 @@ class Feature(QtWidgets.QWidget):
             button.setIconSize(QtCore.QSize(18, 18))
             button.setCursor(Qt.CursorShape.PointingHandCursor)
         for button in (self.play, self.trim):
+            button.setIconSize(QtCore.QSize(21, 18))
             button.setFixedHeight(40)
             button.adjustSize()
         self.star.setFixedSize(44, 40)
@@ -363,7 +364,8 @@ class LastSession(QtWidgets.QWidget):
         self.more.clicked.connect(lambda: self._session and self.see_all.emit(catalog.game_of(self._session.clips[0])))
         self.reel = QtWidgets.QPushButton("Highlight reel", self)
         self.reel.setObjectName("textLink")
-        self.reel.setIcon(icons.icon("film", PALETTE["text_secondary"], 16))
+        self.reel.setIcon(icons.icon("film", PALETTE["text_secondary"], 16, gap=4))
+        self.reel.setIconSize(QtCore.QSize(20, 16))
         self.reel.setToolTip("Join the best moments of this session into one video")
         self.reel.setCursor(Qt.CursorShape.PointingHandCursor)
         self.reel.clicked.connect(lambda: self._session and self.reel_requested.emit(list(self._session.clips)))
@@ -373,7 +375,7 @@ class LastSession(QtWidgets.QWidget):
         self.earlier = QtWidgets.QLabel("Before that", self)
         self.earlier.setObjectName("cardCaption")
         self.before = ClipList(art, RowDelegate(art, games, preview), self, scrolls=False)
-        self.before.delegate.when = catalog.when_short
+        self.before.delegate.when = self._when_before
         self._others: list[Clip] = []
         self._older: list[Clip] = []
 
@@ -387,7 +389,10 @@ class LastSession(QtWidgets.QWidget):
         own = library.of_game(catalog.game_of(best))
         known = {int(clip["id"]) for clip in clips}
         self._others = [clip for clip in clips[::-1] if clip is not best]
-        self._older = [clip for clip in own if int(clip["id"]) not in known and not catalog.edit_label(clip)]
+        # This game's clips first. Those of other games fill the room that is left beside the picture.
+        game = catalog.game_of(best)
+        rest = [clip for clip in library.clips if catalog.game_of(clip) != game]
+        self._older = [clip for clip in (*own, *rest) if int(clip["id"]) not in known and not catalog.edit_label(clip)]
         self.tally.set_clips(clips)
         self.more.setText(f"See all {len(own)} clips")
         self.more.setVisible(len(own) > 1)
@@ -396,6 +401,11 @@ class LastSession(QtWidgets.QWidget):
         self.before.setAccessibleName("Before that")
         self.feature.set_clip(best)
         self.arrange()
+
+    def _when_before(self, clip: Clip) -> str:
+        game, when = catalog.game_of(clip), catalog.when_short(clip)
+        here = self._session is not None and game == catalog.game_of(self._session.clips[0])
+        return when if here else f"{game}, {when[:1].lower() + when[1:] if when.startswith(('Today', 'Yesterday')) else when}"
 
     def height_for(self, width: int, view: int) -> int:
         return self._HEAD + self._stage(width, view).height() + 34
@@ -480,11 +490,11 @@ class Welcome(QtWidgets.QWidget):
         self.main.setProperty("play", "true")
         self.main.clicked.connect(self._on_main)
         self.second = QtWidgets.QPushButton("Use hotkeys in games", self)
-        self.second.setIcon(icons.icon("keyboard", "#ffffff", 20))
+        self.second.setIcon(icons.icon("keyboard", "#ffffff", 20, gap=4))
         self.second.clicked.connect(self.hotkeys_requested)
         for button in (self.main, self.second):
             button.setProperty("big", "true")
-            button.setIconSize(QtCore.QSize(20, 20))
+            button.setIconSize(QtCore.QSize(24, 20))
             button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.note = QtWidgets.QLabel(
             "Multi-kills and aces in Counter-Strike 2 and Dota 2 are clipped without pressing anything.", self
@@ -501,11 +511,11 @@ class Welcome(QtWidgets.QWidget):
         if ready.running:
             self.words.setText(f"Clipz always has the last {span} ready, so the moment is already recorded when you press it.")
             self.main.setText("Save a clip now")
-            self.main.setIcon(icons.icon("save", PALETTE["bg_base"], 20))
+            self.main.setIcon(icons.icon("save", PALETTE["bg_base"], 20, gap=4))
         else:
             self.words.setText(f"First turn on the replay buffer. From then on Clipz always has the last {span} ready.")
             self.main.setText("Turn on the replay buffer")
-            self.main.setIcon(icons.icon("power", PALETTE["bg_base"], 20))
+            self.main.setIcon(icons.icon("power", PALETTE["bg_base"], 20, gap=4))
         self.second.setVisible(not ready.keys_work_in_games)
         self._place()
 
@@ -660,6 +670,8 @@ class PageHeader(QtWidgets.QWidget):
         self._game = ""
         self._title = ""
         self._note = ""
+        self._bare = False  # neither chips nor a game's cover
+        self.headed = True  # the clips below start with a heading, which brings its own distance
         self._haze: QtGui.QImage | None = None
         self.tally = Tally(self)
         self.chips = {key: self._chip(key, label, self.kind_chosen) for key, label in _KINDS}
@@ -674,11 +686,13 @@ class PageHeader(QtWidgets.QWidget):
         self.game.setIconSize(QtCore.QSize(16, 16))
         self.game.activated.connect(lambda _index: self.game_chosen.emit(str(self.game.currentData())))
         for box in (self.sort, self.game):
+            box.setProperty("quiet", "true")
             box.setFixedHeight(36)
             box.setMaximumWidth(230)
             box.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.rules = QtWidgets.QPushButton("Auto-clipping", self)
-        self.rules.setIcon(icons.icon("bolt", PALETTE["text_primary"], 16))
+        self.rules.setIcon(icons.icon("bolt", PALETTE["text_primary"], 16, gap=4))
+        self.rules.setIconSize(QtCore.QSize(20, 16))
         self.rules.setToolTip("Choose which plays Clipz saves by itself in this game")
         self.rules.setCursor(Qt.CursorShape.PointingHandCursor)
         self.rules.setFixedHeight(36)
@@ -701,6 +715,7 @@ class PageHeader(QtWidgets.QWidget):
         if game != self._game:
             self._haze = self.games.haze(game) if game else None
         self._game, self._title, self._note = game, title, note
+        self._bare = not game and not filters and query is None
         self.rules.setVisible(bool(game) and game != "Desktop")
         for chip in self.chips.values():
             chip.setVisible(filters)
@@ -731,10 +746,12 @@ class PageHeader(QtWidgets.QWidget):
     # -------------------------------------------------------------- layout and painting
 
     def _bar_top(self) -> int:
-        return self._TOP + self._COVER.height() + 22 if self._game else 82
+        if self._game:
+            return self._TOP + self._COVER.height() + 22
+        return 27 if self._bare else 82  # with nothing but the two lists, those stand beside the title
 
     def height_for(self, _width: int) -> int:
-        return self._bar_top() + 34 + (22 if self._game else 10)
+        return self._bar_top() + 34 + (22 if self._game else 10) + (0 if self.headed else 14)
 
     def _place(self) -> None:
         margin = edge(self.width())
@@ -811,7 +828,8 @@ class PageHeader(QtWidgets.QWidget):
         font, small = fonts.text(26, 700), fonts.text(15, 400)
         metrics = QtGui.QFontMetrics(font)
         note = QtGui.QFontMetrics(small).horizontalAdvance(self._note)
-        title = metrics.elidedText(self._title, Qt.TextElideMode.ElideRight, self.width() - 2 * margin - note - 20)
+        lists = sum(box.width() + 8 for box in (self.sort, self.game) if not box.isHidden()) if self._bare else 0
+        title = metrics.elidedText(self._title, Qt.TextElideMode.ElideRight, self.width() - 2 * margin - note - 20 - lists)
         painter.setFont(font)
         painter.setPen(QtGui.QColor(PALETTE["text_primary"]))
         painter.drawText(margin, 53, title)
@@ -876,7 +894,9 @@ class BrowseView(QtWidgets.QWidget):
         delegate = self.grid.delegate
         delegate.game_known = bool(page or self.game)
         rows: list[Any] = [None]  # the first row is the room for the header
-        if self.sort in {"newest", "oldest"} and self.place != "search":
+        # Favorites and search results are few and far apart: a heading for each day would leave most rows empty.
+        self.header.headed = self.sort in {"newest", "oldest"} and self.place not in {"favorites", "search"}
+        if self.header.headed:
             for label, members in catalog.grouped(clips):
                 rows += [Heading(label, len(members)), *members]
             delegate.when = self._under_heading

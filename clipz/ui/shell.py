@@ -300,9 +300,9 @@ class StripAction(_Quiet):
 
     def _fit(self) -> None:
         self.setAccessibleName(f"{self.text()}, {self._key}" if self._key else self.text())
-        lead = key_width(self._key) + 9 if self._key else 0
+        key = key_width(self._key) + 9 + 8 if self._key else 13
         words = QtGui.QFontMetrics(fonts.text(14, 500, tabular=True)).horizontalAdvance(self.text())
-        self.setFixedWidth(11 + lead + words + 13 + (15 if self._red else 0))
+        self.setFixedWidth(13 + words + key + (15 if self._red else 0))
         self.update()
 
     def paintEvent(self, _event: QtGui.QPaintEvent) -> None:  # noqa: N802
@@ -314,10 +314,7 @@ class StripAction(_Quiet):
             painter.setBrush(QtGui.QColor(PALETTE[over if self.underMouse() else rest]))
             painter.drawRoundedRect(area, 9, 9)
         painter.setOpacity(1.0 if self.isEnabled() else 0.4)
-        x = 11.0
-        if self._key:
-            paint_key(painter, x, self.height() / 2, self._key)
-            x += key_width(self._key) + 9
+        x = 13.0
         if self._red:
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QtGui.QColor(PALETTE["accent"]))
@@ -326,6 +323,8 @@ class StripAction(_Quiet):
         painter.setFont(fonts.text(14, 500, tabular=True))
         painter.setPen(QtGui.QColor(PALETTE["text_primary"]))
         painter.drawText(QtCore.QRectF(x, 0, self.width(), self.height()), _LEFT, self.text())
+        if self._key:
+            paint_key(painter, self.width() - key_width(self._key) - 8, self.height() / 2, self._key)
         painter.setOpacity(1.0)
         if self.hasFocus():
             _ring(painter, area, 8)

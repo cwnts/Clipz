@@ -592,7 +592,7 @@ class Library:
             if len(sitting.clips) >= 3 and (latest is None or sitting.start != latest.start):
                 key = f"session:{game_of(sitting.clips[0])}:{sitting.start.timestamp():.0f}"
                 rows.append(Shelf(key, sitting.title(), sitting.clips[::-1]))
-        best = self.best()
+        best = [clip for clip in self.best() if not clip.get("favorite")]  # those have a shelf of their own
         if len(best) >= 3:
             rows.insert(min(1, len(rows)), Shelf("best", "Best plays", best))
         kept = self.favorites()

@@ -16,8 +16,14 @@
 
 ### Changed
 - **Lighter Qt6 GUI**: preview players cap frame decoding to 24 fps and downscale frames once to target display bounds; background previews and artwork generation pause and release hardware video decode memory automatically whenever a game is in front or Clipz is hidden in the tray; POSIX signal handling and daemon status watching are now event-driven with zero idle polling wakeups; screen-cue capture is capped to 720p.
+- **A calmer window**: quiet key hints after each action, softer lines, more air between icons and words, and a home page whose side list fills up with clips from your other games.
+- **Favorites** is one dense grid without a heading for every day, and **Best plays** leaves out the clips Favorites already shows.
 
 ### Fixed
+- Cleaning up storage no longer deletes a clip you made a favorite at that moment, or a picture another clip still uses.
+- Clips saved and recordings started at the same moment no longer overwrite or run into each other.
+- A settings file with a broken section no longer stops Clipz from opening; that section goes back to its defaults.
+- Search results no longer stick to the filters above them.
 - Clipz keeps recording without sound, and says so, when a sound device cannot be opened.
 - Declining to share the screen on Wayland no longer makes Clipz ask again and again; recording waits until you start it.
 - Cutting a clip by hand while **Smart trim action** is still looking no longer loses your cut.

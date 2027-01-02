@@ -56,8 +56,8 @@ class DiagnosticsPage(QtWidgets.QWidget):
         title = QtWidgets.QLabel("Diagnostics")
         title.setObjectName("pageTitle")
         self.rerun = QtWidgets.QPushButton("Check again")
-        self.rerun.setIcon(icons.icon("refresh", "#ffffff", 16))
-        self.rerun.setIconSize(QtCore.QSize(16, 16))
+        self.rerun.setIcon(icons.icon("refresh", "#ffffff", 16, gap=4))
+        self.rerun.setIconSize(QtCore.QSize(20, 16))
         self.rerun.clicked.connect(self.rerun_requested)
         self.copy = QtWidgets.QPushButton("Copy report")
         self.copy.clicked.connect(self._copy)
@@ -71,10 +71,10 @@ class DiagnosticsPage(QtWidgets.QWidget):
         self._root.addSpacing(10)
 
         self.cards = {
-            "replay": SummaryCard("Replay & GPU"),
-            "sound": SummaryCard("Audio & Mic"),
-            "hotkeys": SummaryCard("In-Game Hotkeys"),
-            "engine": SummaryCard("Self-Contained Engine"),
+            "replay": SummaryCard("Replay and GPU"),
+            "sound": SummaryCard("Sound and microphone"),
+            "hotkeys": SummaryCard("Hotkeys in games"),
+            "engine": SummaryCard("Recorder and editor"),
         }
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(12)

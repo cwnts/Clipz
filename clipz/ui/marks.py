@@ -50,19 +50,15 @@ def key_width(key: str) -> int:
 
 
 def paint_key(painter: QtGui.QPainter, x: float, middle: float, key: str, *, on: str = "") -> None:
-    """A key cap whose left edge is at `x`, centred on `middle`.
+    """A quiet key cap whose left edge is at `x`, centred on `middle`.
 
     On a filled button `on` names the palette colour of the button's own text, and the cap is drawn in that.
     """
     box = QtCore.QRectF(round(x) + 0.5, round(middle - KEY_HEIGHT / 2) + 0.5, key_width(key) - 1, KEY_HEIGHT - 1)
-    ink = QtGui.QColor(PALETTE[on or "text_primary"])
-    if on:
-        line, fill = QtGui.QColor(ink), QtGui.QColor(ink)
-        line.setAlpha(100)
-        fill.setAlpha(20)
-    else:
-        line, fill = QtGui.QColor(PALETTE["border_strong"]), QtGui.QColor(PALETTE["bg_elevated"])
-    painter.setPen(QtGui.QPen(line, 1.0))
+    ink = QtGui.QColor(PALETTE[on or "text_secondary"])
+    fill = QtGui.QColor(PALETTE[on or "text_primary"])
+    fill.setAlpha(22)
+    painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(fill)
     painter.drawRoundedRect(box, KEY_RADIUS, KEY_RADIUS)
     painter.setFont(_key_font())

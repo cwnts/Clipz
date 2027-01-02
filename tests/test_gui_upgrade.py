@@ -614,6 +614,29 @@ class WindowTest(unittest.TestCase):
         settings.load({**cfg, "recorder": {**cfg["recorder"], "gpu_eco_mode": "quality"}})
         self.assertEqual(choice.value(), "quality")
 
+    def test_lists_leave_no_empty_rows(self) -> None:
+        from clipz import catalog
+
+        window, page = self.window, self.window.library_page
+        header, grid = page.browse.header, page.browse.grid
+        window._go("clips")
+        self.assertTrue(header.headed)
+        self.assertGreater(header.game.y(), 60)
+        window._go("favorites")
+        self.assertFalse(header.headed)
+        self.assertLess(header.game.y(), 60)  # beside the title
+        grid.doItemsLayout()
+        first = grid.visualRect(grid.model_.index(1))
+        self.assertGreater(first.top(), header.sort.geometry().bottom() + 8)
+        window._go("home")
+        last = page.home.last
+        game = catalog.game_of(last._session.clips[0])
+        others = [clip for clip in last._older if catalog.game_of(clip) != game]
+        self.assertTrue(others)
+        self.assertEqual(last._older[-len(others) :], others)  # this game's own clips come first
+        self.assertTrue(last._when_before(others[0]).startswith(catalog.game_of(others[0]) + ", "))
+        self.assertNotIn(game, last._when_before(last._session.clips[0]))
+
     def test_diagnostics_at_a_glance(self) -> None:
         window, page = self.window, self.window.diagnostics_page
         window._show_page(3)
@@ -621,11 +644,11 @@ class WindowTest(unittest.TestCase):
         self.set_status({**PLAYING, "gpu": "RTX 4070"})
         self.assertEqual(list(page.cards), ["replay", "sound", "hotkeys", "engine"])
         said = {key: card.accessibleName() for key, card in page.cards.items()}
-        self.assertTrue(said["replay"].startswith("Replay & GPU: Ready"))
+        self.assertTrue(said["replay"].startswith("Replay and GPU: Ready"))
         self.assertIn("RTX 4070", said["replay"])
-        self.assertTrue(said["sound"].startswith("Audio & Mic: "))
-        self.assertTrue(said["hotkeys"].startswith("In-Game Hotkeys: Only in Clipz"))
-        self.assertTrue(said["engine"].startswith("Self-Contained Engine: "))
+        self.assertTrue(said["sound"].startswith("Sound and microphone: "))
+        self.assertTrue(said["hotkeys"].startswith("Hotkeys in games: Only in Clipz"))
+        self.assertTrue(said["engine"].startswith("Recorder and editor: "))
         self.assertNotIn("Checking", said["engine"])
         self.assertIn("Background engine", page.report.toPlainText())
         QTest.mouseClick(page.copy, LEFT)

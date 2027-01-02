@@ -120,11 +120,29 @@ def pixmap(name: str, color: str = "#f4f5f7", size: int = 20, stroke: float = 1.
     return result
 
 
-def icon(name: str, color: str = "#f4f5f7", size: int = 20, checked_color: str | None = None) -> QtGui.QIcon:
-    """A QIcon with a muted disabled variant and, optionally, a distinct checked (selected) color."""
+def icon(name: str, color: str = "#f4f5f7", size: int = 20, checked_color: str | None = None, *, gap: int = 0) -> QtGui.QIcon:
+    """A QIcon with a muted disabled variant and, optionally, a distinct checked (selected) color.
+
+    Qt always puts 4 px between an icon and the words of a button. `gap` adds to that: the icon is so much wider,
+    and the button's icon size has to be too.
+    """
+
+    def drawn(ink: str) -> QtGui.QPixmap:
+        picture = pixmap(name, ink, size)
+        if not gap:
+            return picture
+        ratio = picture.devicePixelRatio()
+        wide = QtGui.QPixmap(round((size + gap) * ratio), picture.height())
+        wide.setDevicePixelRatio(ratio)
+        wide.fill(QtCore.Qt.GlobalColor.transparent)
+        painter = QtGui.QPainter(wide)
+        painter.drawPixmap(0, 0, picture)
+        painter.end()
+        return wide
+
     result = QtGui.QIcon()
-    result.addPixmap(pixmap(name, color, size), QtGui.QIcon.Mode.Normal, QtGui.QIcon.State.Off)
-    result.addPixmap(pixmap(name, "#5d616a", size), QtGui.QIcon.Mode.Disabled, QtGui.QIcon.State.Off)
+    result.addPixmap(drawn(color), QtGui.QIcon.Mode.Normal, QtGui.QIcon.State.Off)
+    result.addPixmap(drawn("#5d616a"), QtGui.QIcon.Mode.Disabled, QtGui.QIcon.State.Off)
     if checked_color:
-        result.addPixmap(pixmap(name, checked_color, size), QtGui.QIcon.Mode.Normal, QtGui.QIcon.State.On)
+        result.addPixmap(drawn(checked_color), QtGui.QIcon.Mode.Normal, QtGui.QIcon.State.On)
     return result

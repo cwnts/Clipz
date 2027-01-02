@@ -505,9 +505,9 @@ class RowDelegate(CardDelegate):
         view = option.widget
         current = isinstance(view, ClipView) and view.playing_id == int(clip["id"])
         if inside or current:
-            painter.setPen(QtGui.QPen(QtGui.QColor(PALETTE["border"]), 1))
+            painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QtGui.QColor(PALETTE["bg_elevated" if current else "bg_surface"]))
-            painter.drawRoundedRect(QtCore.QRectF(option.rect).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
+            painter.drawRoundedRect(QtCore.QRectF(option.rect), 12, 12)
         rect = self.art_rect(option.rect)
         moving = self.preview.moving(view, int(clip["id"])) if self.preview else None
         small = rect.width() < 120
@@ -523,7 +523,9 @@ class RowDelegate(CardDelegate):
         paint_title(painter, x, middle - 20, right - x - 4, clip, 14 if small else 15)
         painter.setFont(fonts.text(13, 400, tabular=True))
         painter.setPen(QtGui.QColor(PALETTE["text_secondary"]))
-        painter.drawText(QtCore.QRect(x, middle + 1, right - x - 4, 18), _LEFT, "Playing now" if current else self.when(clip))
+        line = "Playing now" if current else self.when(clip)
+        line = painter.fontMetrics().elidedText(line, Qt.TextElideMode.ElideRight, right - x - 4)
+        painter.drawText(QtCore.QRect(x, middle + 1, right - x - 4, 18), _LEFT, line)
         self._paint_tools(painter, option.rect, clip, inside, hot, over_picture=False)
         painter.restore()
 
