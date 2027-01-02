@@ -653,7 +653,7 @@ class FFmpegReplayBuffer:
             raise RuntimeError("The replay buffer is not running.")
         self.staging_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
-        out = self.staging_dir / f"Replay_{stamp}_{int(time.time() * 1000) % 1000:03d}.mp4"
+        out = self.staging_dir / f"Replay_{stamp}_{secrets.token_hex(6)}.mp4"
         joined = out.with_name(f".{out.stem}.{threading.get_ident()}.ts")
         try:
             with self._ring_lock:  # nothing may be dropped meanwhile
@@ -688,7 +688,7 @@ class FFmpegReplayBuffer:
         with self._ring_lock:
             finished = self._segments()[:-1]
             self._recorded_until = finished[-1].stat().st_mtime_ns if finished else 0
-            self._recording = self.staging_dir / f"Recording_{time.strftime('%Y-%m-%d_%H-%M-%S')}.ts"
+            self._recording = self.staging_dir / f"Recording_{time.strftime('%Y-%m-%d_%H-%M-%S')}_{secrets.token_hex(6)}.ts"
             self._recording_over = False
         return None
 
@@ -751,7 +751,9 @@ def _to_mp4(stream: Path, out: Path, timeout: float) -> str:
     if result is not None and result.returncode == 0 and out.is_file():
         return ""
     out.unlink(missing_ok=True)
-    return result.stderr.strip()[-300:] if result else "ffmpeg could not run"
+    if result is None:
+        return "ffmpeg could not run"
+    return result.stderr.strip()[-300:] or "ffmpeg did not produce an MP4"
 
 
 def finish_recording(path: Path) -> Path:
