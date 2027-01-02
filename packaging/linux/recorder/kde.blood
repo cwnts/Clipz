@@ -123,7 +123,7 @@ pub fn share_screen(path: str, wanted: str, cursor: bool) -> (Wayland, u64) need
     }
     let name = if wanted == "" { first } else { wanted }
     for i in 0..screens.len() { if names[i] == name { chosen = screens[i] } }
-    if chosen == 0 { fail .Fatal { why: "there is no screen called $wanted" } }
+    if chosen == 0 { fail .NoScreen { wanted: wanted.clone() } }
 
     let stream = answered + 1
     send(w, request(sharing, 0, numbers([stream, chosen, if cursor { 2 } else { 1 }])))?

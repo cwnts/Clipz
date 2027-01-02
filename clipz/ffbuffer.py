@@ -521,6 +521,10 @@ class FFmpegReplayBuffer:
                 raise macos.PermissionNeeded(macos.permission_help("screen"))
             if method in _ASKS and code == _NO_SCREEN:
                 raise SharingRefused(_SHARE_A_SCREEN)
+            if method == linux_capture.KDE and code == linux_capture.NOT_CONNECTED:
+                # The other ways would ask which screen to share, or record a different one.
+                target = self.cfg.get("recorder", {}).get("capture_target")
+                raise RuntimeError(f"The screen {target} is not connected. Choose another one under Settings, Recording.")
             silent_because = method if sounds else ""
             errors.append(f"{method}: exited with code {code}")
         tail = _tail_of_log()

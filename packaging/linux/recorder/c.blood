@@ -72,6 +72,7 @@ pub extern service C {
     fn pw_properties(text: u64) -> u64 = "pw_properties_new_string"
     fn pw_stream(loop_: u64, name: std.ffi.CStr, properties: u64, events: u64, data: u64) -> u64 = "pw_stream_new_simple"
     fn pw_connect(stream: u64, direction: u32, target: u32, flags: u32, params: u64, n: u32) -> i32 = "pw_stream_connect"
+    fn pw_disconnect(stream: u64) -> i32 = "pw_stream_disconnect"
     fn pw_update(stream: u64, params: u64, n: u32) -> i32 = "pw_stream_update_params"
     fn pw_take(stream: u64) -> u64 = "pw_stream_dequeue_buffer"
     fn pw_give(stream: u64, buffer: u64) = "pw_stream_queue_buffer"
@@ -103,7 +104,8 @@ pub extern service At {
 pub struct Guid { lo: u64, hi: u64 }
 
 /// What ends the recording. `Unshared` means that the user took the screen back that they had shared.
-pub enum Trouble { Fatal { why: str }, Unshared }
+/// `NoScreen` means that the screen asked for is not connected.
+pub enum Trouble { Fatal { why: str }, NoScreen { wanted: str }, Unshared }
 
 pub fn get8(at: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(at).read() }
 pub fn get16(at: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(at).read() }

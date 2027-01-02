@@ -153,8 +153,17 @@ fn put_header(mut out: Out, o: Options, encoder: Encoder, gpu: Gpu) needs { std.
 }
 
 /// A source of sound and how much of it went out.
-struct Sound { notes: u64, read: u64 = 0, pairs: u64 = 0 }
+struct Sound {
+    notes: u64
+    read: u64 = 0
+    pairs: u64 = 0
+    /// A certain device, and not whatever is the default one.
+    chosen: bool = false
+    /// When it last was connected, or was tried to be.
+    tried: u64 = 0
+}
 
+/// The caller must not hold the lock: writing waits for ffmpeg, and meanwhile more sound arrives.
 fn put_silence(mut out: Out, mut sound: Sound, track: u64, pairs: u64, silence: u64) needs { C } {
     let left = pairs
     while left > 0 {
@@ -165,8 +174,8 @@ fn put_silence(mut out: Out, mut sound: Sound, track: u64, pairs: u64, silence: 
     }
 }
 
-/// Sends the sound that arrived since the last time. The caller holds the lock.
-fn put_sound(mut out: Out, mut sound: Sound, track: u64, start: u64, at: u64, room: u64, silence: u64) needs { std.Unsafe, C } {
+/// Sends the sound that arrived since the last time. The caller holds the lock, which is open while this writes: true.
+fn put_sound(loop_: u64, mut out: Out, mut sound: Sound, track: u64, start: u64, at: u64, room: u64, silence: u64) -> bool needs { std.Unsafe, C } {
     let written = get64(sound.notes + WRITTEN)
     if written > sound.read + RING_SIZE { sound.read = written - RING_SIZE }
     let n = written - sound.read
@@ -174,18 +183,26 @@ fn put_sound(mut out: Out, mut sound: Sound, track: u64, start: u64, at: u64, ro
         // Nothing plays, or there is no such device at the moment.
         if at > start + 300_000_000 {
             let (missing, pairs) = sound_gap(at - start - 200_000_000, sound.pairs)
-            if missing { put_silence(mut out, mut sound, track, pairs, silence) }
+            if missing && pairs > 0 {
+                C.pw_unlock(loop_)
+                put_silence(mut out, mut sound, track, pairs, silence)
+                C.pw_lock(loop_)
+                return true
+            }
         }
-        return
+        return false
     }
     let last = get64(sound.notes + WRITTEN_AT)
     let (missing, pairs) = sound_gap(if last > start { last - start } else { 0 }, sound.pairs + n / 4)
-    if missing { put_silence(mut out, mut sound, track, pairs, silence) }
     let skip = if missing { 0 } else { std.num.min(pairs * 4, n) }
     copy_sound(sound.notes, sound.read + skip, room, n - skip)
     sound.read = written
+    C.pw_unlock(loop_)
+    if missing { put_silence(mut out, mut sound, track, pairs, silence) }
     if n > skip { put_packet(mut out, track, sound.pairs * 10 / 48, true, room, n - skip) }
     sound.pairs += (n - skip) / 4
+    C.pw_lock(loop_)
+    true
 }
 
 /// Pictures that were imported, by the buffer they came in.
@@ -272,7 +289,7 @@ fn record(o: Options, wayland: str) needs { std.Unsafe, C, At } fails { Trouble 
     C.pw_lock(loop_)
     let video = open_video(loop_, display, node, o.fps)?
     let sounds = Vec<Sound>.new()
-    for i in 0..o.sounds.len() { sounds.push(Sound { notes: open_sound(loop_, o.sounds[i])? }) }
+    for i in 0..o.sounds.len() { sounds.push(Sound { notes: open_sound(loop_, o.sounds[i])?, chosen: !std.text.starts_with(o.sounds[i], "default_") }) }
 
     let out = Out { room: C.calloc(1, 4096), head: std.bytes.Bytes.new() }
     let sound_room = C.calloc(1, RING_SIZE)
@@ -352,8 +369,18 @@ fn record(o: Options, wayland: str) needs { std.Unsafe, C, At } fails { Trouble 
             if held != 0 && get32(video + REMOVED) == removed { give_back(video, held) }
             held = 0
         }
-        if start > 0 { for i in 0..sounds.len() { put_sound(mut out, mut sounds[i], i + 2, start, at, sound_room, silence) } }
-        if stamp > 0 { continue } // something may have come meanwhile
+        for i in 0..sounds.len() {
+            if get32(sounds[i].notes + STATE) == STREAMING { sounds[i].tried = at }
+            else if sounds[i].chosen && at > sounds[i].tried + 3 * SECOND {
+                connect_again(sounds[i].notes)
+                sounds[i].tried = at
+            }
+        }
+        let wrote = stamp > 0
+        if start > 0 {
+            for i in 0..sounds.len() { if put_sound(loop_, mut out, mut sounds[i], i + 2, start, at, sound_room, silence) { wrote = true } }
+        }
+        if wrote { continue } // something may have come meanwhile
         let wake = if start > 0 { sent + STILL } else { at + STILL }
         wait_until(loop_, if held != 0 { std.num.min(due - interval / 4, wake) } else { wake }, scratch)
     }
@@ -408,6 +435,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
             0
         } catch {
             Trouble.Fatal { why } => { std.sys.Stdio.write_err_bytes("clipz-capture: $why\n")?; 1 }
+            Trouble.NoScreen { wanted } => { std.sys.Stdio.write_err_bytes("clipz-capture: there is no screen called $wanted\n")?; 78 }
             Trouble.Unshared => 77 // what Clipz understands as "the user said no"
             _ => ?
         }

@@ -16,7 +16,10 @@ const RING: u64 = 32
 /// How many bytes of sound arrived since the beginning, and when the last of them did.
 pub const WRITTEN: u64 = 40
 pub const WRITTEN_AT: u64 = 48
+/// Sixteen bytes for asking the time.
 const CLOCK: u64 = 64
+/// The formats it can take, to connect again.
+const OFFERS: u64 = 80
 const EVENTS: u64 = 96
 pub const POD: u64 = 512
 const POD_ROOM: u64 = 3584
@@ -27,6 +30,7 @@ pub const RING_SIZE: u64 = 768_000
 
 pub const FAILED: u32 = 0xffff_ffff
 pub const UNCONNECTED: u32 = 0
+pub const STREAMING: u32 = 3
 
 @c_fn("clipz_on_state")
 pub fn state_changed(notes: u64, _old: i32, new: i32, _why: u64) {
@@ -101,7 +105,7 @@ fn open_stream(loop_: u64, name: std.ffi.CStr, properties: str, sound: bool, nod
     let stream = C.pw_stream(C.pw_loop_get(loop_), name, C.pw_properties(in_c(std.bytes.of_str(properties))), events, notes)
     if stream == 0 { fail .Fatal { why: "PipeWire is not running" } }
     put64(notes + STREAM, stream)
-    let list = C.calloc(offers.len(), 8)
+    let list = if sound { notes + OFFERS } else { C.calloc(offers.len(), 8) } // sound has one offer
     for i in 0..offers.len() { put64(list + i * 8, in_c(offers[i])) }
     // Sound moves on to another device by itself. A screen that is gone must end the recording instead.
     let flags = recorder.spa.FLAG_CONNECT | recorder.spa.FLAG_MAP | (if sound { 0 } else { recorder.spa.FLAG_STAY })
@@ -186,8 +190,9 @@ pub fn open_sound(loop_: u64, source: str) -> u64 needs { std.Unsafe, C } fails 
     property(mut p, recorder.spa.AUDIO_CHANNELS, recorder.spa.INT, 2)
     stereo(mut p)
     let offer = object(recorder.spa.FORMAT_OBJECT, recorder.spa.PARAM_ENUM_FORMAT, p.view_of())
-    // The stream follows when the user picks other speakers or another microphone.
-    let common = "media.type=Audio media.category=Capture media.role=Screen node.latency=1024/48000"
+    // The stream follows when the user picks other speakers or another microphone. Without `linger` it would end for good
+    // when a device is unplugged, or is not there yet.
+    let common = "media.type=Audio media.category=Capture media.role=Screen node.latency=1024/48000 node.linger=true"
     let output = source == "default_output" || std.text.ends_with(source, ".monitor")
     let text = if output { "$common stream.capture.sink=true" } else { common }
     let node = std.text.strip_suffix(source, ".monitor") ?? source
@@ -206,6 +211,14 @@ pub fn newest(notes: u64) -> u64 needs { std.Unsafe, C } {
         found = buffer
     }
     found
+}
+
+/// Connects sound anew. WirePlumber forgets a stream whose device was unplugged, even after the device is back.
+pub fn connect_again(notes: u64) needs { std.Unsafe, C } {
+    let stream = get64(notes + STREAM)
+    let _ = C.pw_disconnect(stream)
+    let flags = recorder.spa.FLAG_CONNECT | recorder.spa.FLAG_MAP
+    let _ = C.pw_connect(stream, 0, recorder.spa.ANY.to_u32(), flags.to_u32(), notes + OFFERS, 1)
 }
 
 pub fn give_back(notes: u64, buffer: u64) needs { std.Unsafe, C } { C.pw_give(get64(notes + STREAM), buffer) }

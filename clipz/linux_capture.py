@@ -7,6 +7,7 @@ directly. Other desktops share it through their portal, which asks the user once
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import secrets
@@ -27,6 +28,7 @@ KDE = "own_kde"
 PORTAL = "own_portal"
 METHODS = (KDE, PORTAL)
 NO_SCREEN = 77  # the same meaning as in qt_capture
+NOT_CONNECTED = 78  # the chosen screen is not there
 
 _PORTAL = "org.freedesktop.portal.Desktop"
 _PORTAL_PATH = "/org/freedesktop/portal/desktop"
@@ -34,7 +36,8 @@ _SCREENCAST = "org.freedesktop.portal.ScreenCast"
 _ANSWER_WITHIN = 300.0  # the user may take a moment to find the question
 _QUALITY = {"medium": 28, "high": 25, "very_high": 22, "ultra": 19}
 
-_found: dict[str, frozenset[str]] = {}
+_ASK_AGAIN = 30.0
+_found: dict[str, tuple[float, frozenset[str]]] = {}  # by display: until when it counts, and what was found
 
 
 def helper_path() -> str | None:
@@ -53,16 +56,20 @@ def abilities() -> frozenset[str]:
     helper = helper_path()
     if not helper or not display:
         return frozenset()
-    if display not in _found:
-        try:
-            result = subprocess.run([helper, "--check"], capture_output=True, text=True, timeout=15.0, check=False)
-        except (OSError, subprocess.SubprocessError):
-            return frozenset()
+    until, words = _found.get(display, (0.0, frozenset()))
+    if time.monotonic() < until:
+        return words
+    try:
+        result = subprocess.run([helper, "--check"], capture_output=True, text=True, timeout=15.0, check=False)
         words = frozenset(result.stdout.split())
-        if "gl" not in words:
-            return frozenset()  # not remembered: right after the login the desktop may not be ready
-        _found[display] = words
-    return _found[display]
+    except (OSError, subprocess.SubprocessError):
+        words = frozenset()
+    if "gl" not in words:
+        words = frozenset()
+    # Right after the login the desktop may not be ready, so only the best answer is kept for good.
+    complete = "kde" in words or (words and "KDE" not in os.environ.get("XDG_CURRENT_DESKTOP", "").upper())
+    _found[display] = (math.inf if complete else time.monotonic() + _ASK_AGAIN, words)
+    return words
 
 
 def _simple_sound(track: str) -> bool:
@@ -238,7 +245,7 @@ def run_portal_helper(argv: list[str]) -> int:
         return 1
     if remember and token:
         memory.parent.mkdir(parents=True, exist_ok=True)
+        memory.touch(0o600)
         memory.write_text(token, encoding="utf-8")
-        memory.chmod(0o600)
     os.set_inheritable(portal.bus.fileno(), True)
     os.execv(helper, [helper, "--node", str(node), *options])

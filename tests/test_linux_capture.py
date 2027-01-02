@@ -65,6 +65,44 @@ class Choice(OnWayland):
         self.assertEqual(ffbuffer.capture_methods(config()), ["qt_wayland"])
 
 
+class Check(unittest.TestCase):
+    def test_an_answer_from_right_after_the_login_is_not_kept(self):
+        answers, asked, clock = ["", "gl nvenc\n", "gl nvenc kde\n"], [], [100.0]
+
+        def run(command, **_options):
+            asked.append(command)
+            return subprocess.CompletedProcess(command, 0, answers[len(asked) - 1], "")
+
+        with (
+            mock.patch.object(linux_capture, "_found", {}),
+            mock.patch.object(linux_capture, "helper_path", return_value="/opt/clipz-capture"),
+            mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0", "XDG_CURRENT_DESKTOP": "KDE"}),
+            mock.patch.object(linux_capture.subprocess, "run", side_effect=run),
+            mock.patch.object(linux_capture.time, "monotonic", side_effect=lambda: clock[0]),
+        ):
+            self.assertEqual(linux_capture.abilities(), frozenset())
+            self.assertEqual(linux_capture.abilities(), frozenset())
+            self.assertEqual(len(asked), 1)
+            clock[0] += 31
+            self.assertEqual(linux_capture.abilities(), {"gl", "nvenc"})
+            clock[0] += 31
+            self.assertEqual(linux_capture.abilities(), {"gl", "nvenc", "kde"})
+            clock[0] += 3600
+            self.assertIn("kde", linux_capture.abilities())
+            self.assertEqual(len(asked), 3)
+
+
+class Start(OnWayland):
+    def test_a_missing_screen_does_not_lead_to_a_question(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(ffbuffer, "ffmpeg_path", return_value="ffmpeg"):
+            buffer = ffbuffer.FFmpegReplayBuffer(config(capture_target="DP-9", replay_storage="disk"))
+            buffer.staging_dir = Path(folder)
+            gone = mock.Mock(poll=mock.Mock(return_value=linux_capture.NOT_CONNECTED))
+            with mock.patch.object(buffer, "_launch", return_value=gone) as launch:
+                self.assertRaisesRegex(RuntimeError, "DP-9 is not connected", buffer.start)
+            self.assertEqual([call.args[0] for call in launch.call_args_list], ["own_kde"])
+
+
 class Commands(OnWayland):
     def test_helper_encodes_and_ffmpeg_only_copies(self):
         helper, ffmpeg = ffbuffer.build_capture_commands(config(quality="12000"), Path("ring"), "own_kde")
