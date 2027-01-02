@@ -101,7 +101,7 @@ class Capture(unittest.TestCase):
     def test_cue_limits_are_separate_from_recording(self):
         with mock.patch.object(sysinfo, "IS_LINUX", True), mock.patch.object(shutil, "which", return_value="gsr"):
             for size in ("0x0", "3840x2160", "1400x600", "1024x900", "960x540"):
-                cfg = {"recorder": {"resolution": size}}
+                cfg = {"recorder": {"resolution": size, "backend": "gsr"}}
                 [(cmd, _, _)] = screen._ways(cfg)
                 self.assertEqual(option(cmd, "-s"), size if size == "960x540" else "1280x720")
                 self.assertEqual(cfg["recorder"]["resolution"], size)

@@ -51,6 +51,11 @@ squashfuse (BSD), libfuse (LGPL v2.1), zstd (BSD), zlib (zlib licence) and musl 
 sound libraries that Qt needs, taken unmodified from AlmaLinux 9; their sources are at
 https://repo.almalinux.org/vault/.
 
+## Blood
+
+Clipz's screen recorder for Linux is written in Blood and contains parts of its standard library and runtime:
+https://github.com/anomalyco/blood (copyright (c) 2026 Anomaly, under the MIT License, whose text is below).
+
 ## Reading Rainbow Six Siege's match replays
 
 `clipz/games_live/siege.py` finds the kills of a round in the replay file that the game saves. How such a file is built
@@ -77,8 +82,8 @@ Both are under the MIT License:
 
 ## Used, but not included
 
-- gpu-screen-recorder (https://git.dec05eba.com/gpu-screen-recorder, GPL v3) records the screen on Linux. Clipz runs it
-  as a separate program.
+- gpu-screen-recorder (https://git.dec05eba.com/gpu-screen-recorder, GPL v3) can record the screen on Linux
+  instead of Clipz's own recorder. Clipz runs it as a separate program.
 - LayerShellQt (https://invent.kde.org/plasma/layer-shell-qt, LGPL v2.1 or later) puts the in-game overlay above
   fullscreen games on Wayland. The Arch package depends on it and loads it when the overlay opens.
 

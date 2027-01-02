@@ -62,9 +62,13 @@ chmod +x Clipz-4.0.0-linux-x86_64.AppImage
 ./Clipz-4.0.0-linux-x86_64.AppImage
 ```
 
-The AppImage brings Python, Qt, FFmpeg, desktop portal hotkeys, notifications and a built-in Wayland screen-capture
-fallback, so no extra packages are required. When [gpu-screen-recorder](https://git.dec05eba.com/gpu-screen-recorder/about/)
-is installed on your system, Clipz automatically uses it for zero-copy GPU recording.
+The AppImage brings Python, Qt, FFmpeg, hotkeys, notifications and its own screen recorder, so no extra packages are
+required.
+
+On Wayland, pictures stay on the graphics card from the screen to the finished video if you have an NVIDIA card. KDE Plasma
+records right away; other desktops ask once which screen to share. With AMD or Intel graphics, or on an X11 desktop,
+Clipz records too, but [gpu-screen-recorder](https://git.dec05eba.com/gpu-screen-recorder/about/) does it with less work.
+Clipz uses it there when it is installed.
 
 On Arch Linux and CachyOS, use the package:
 

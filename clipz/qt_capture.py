@@ -1,9 +1,8 @@
 """Self-contained Wayland & cross-platform screen capture fallback using bundled PyQt6.QtMultimedia.
 
-When gpu-screen-recorder is installed on Linux, Clipz uses it for zero-copy GPU capture.
-When a user runs the standalone Clipz AppImage on a stock Wayland desktop without gpu-screen-recorder,
-this helper captures the screen through Qt 6's native XDG ScreenCast Portal + PipeWire backend and
-streams steady-cadence raw RGBA frames over stdout straight into the bundled ffmpeg replay ring buffer.
+On Wayland, Clipz records with its own recorder (see linux_capture.py). Where that can't run, this helper
+captures the screen through Qt 6's native XDG ScreenCast Portal + PipeWire backend and streams steady-cadence raw RGBA
+frames over stdout straight into the bundled ffmpeg replay ring buffer.
 """
 
 from __future__ import annotations
@@ -87,6 +86,11 @@ def ffmpeg_input_args(cfg: dict[str, Any]) -> list[str]:
 
 def run_capture_helper(argv: list[str] | None = None) -> int:
     """Capture the primary screen via QScreenCapture and write fixed-size RGBA frames to stdout."""
+    argv = sys.argv[1:] if argv is None else argv
+    if "--portal" in argv:
+        from .linux_capture import run_portal_helper
+
+        return run_portal_helper(argv)
     parser = argparse.ArgumentParser(prog="clipz-qt-capture")
     parser.add_argument("--capture-helper", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--fps", type=int, default=30)

@@ -1,0 +1,101 @@
+// The live Matroska stream that ffmpeg reads from standard output.
+namespace recorder
+
+/// One tenth of a millisecond, in nanoseconds: 60 pictures a second do not fit into whole milliseconds.
+pub const TICK: u64 = 100_000
+
+pub struct Track {
+    codec: str
+    /// Parameter sets of the video, or nothing.
+    private: Vec<u8>
+    width: u64 = 0
+    height: u64 = 0
+    /// Pictures a second at most. ffmpeg would guess something absurd from the clock otherwise.
+    fps: u64 = 0
+    /// Interleaved 16-bit channels at 48 kHz, or 0 for a picture.
+    channels: u64 = 0
+}
+
+/// An EBML element id, which brings its own length marker.
+priv fn put_id(mut out: std.bytes.Bytes, id: u64) {
+    if id > 0xffffff { out.push_byte((id >> 24).to_u8()) }
+    if id > 0xffff { out.push_byte(((id >> 16) & 255).to_u8()) }
+    if id > 0xff { out.push_byte(((id >> 8) & 255).to_u8()) }
+    out.push_byte((id & 255).to_u8())
+}
+
+/// A length, always written with eight bytes.
+priv fn put_length(mut out: std.bytes.Bytes, n: u64) {
+    out.push_u64_be(n | 0x0100_0000_0000_0000)
+}
+
+pub fn element(mut out: std.bytes.Bytes, id: u64, body: [u8]) {
+    put_id(mut out, id)
+    put_length(mut out, body.len())
+    out.push_bytes(body)
+}
+
+pub fn number(mut out: std.bytes.Bytes, id: u64, v: u64) {
+    put_id(mut out, id)
+    put_length(mut out, 8)
+    out.push_u64_be(v)
+}
+
+pub fn header(tracks: [Track]) -> Vec<u8> {
+    let ebml = std.bytes.Bytes.new()
+    element(mut ebml, 0x4282, b"matroska")
+    number(mut ebml, 0x4287, 4)
+    number(mut ebml, 0x4285, 2)
+    let info = std.bytes.Bytes.new()
+    number(mut info, 0x2ad7b1, TICK)
+    element(mut info, 0x4d80, b"Clipz")
+    element(mut info, 0x5741, b"Clipz")
+    let list = std.bytes.Bytes.new()
+    for i in 0..tracks.len() {
+        let track = tracks[i]
+        let entry = std.bytes.Bytes.new()
+        number(mut entry, 0xd7, i + 1)
+        number(mut entry, 0x73c5, i + 1)
+        number(mut entry, 0x9c, 0)
+        element(mut entry, 0x86, track.codec)
+        if track.private.len() > 0 { element(mut entry, 0x63a2, track.private) }
+        let inner = std.bytes.Bytes.new()
+        if track.channels > 0 {
+            number(mut entry, 0x83, 2)
+            put_id(mut inner, 0xb5)
+            put_length(mut inner, 4)
+            inner.push_u32_be(0x473b8000) // 48000 as a 32-bit float
+            number(mut inner, 0x9f, track.channels)
+            number(mut inner, 0x6264, 16)
+            element(mut entry, 0xe1, inner.view_of())
+        } else {
+            number(mut entry, 0x83, 1)
+            number(mut entry, 0x23e383, 1_000_000_000 / track.fps)
+            number(mut inner, 0xb0, track.width)
+            number(mut inner, 0xba, track.height)
+            if track.codec == "V_UNCOMPRESSED" { element(mut inner, 0x2eb524, b"NV12") }
+            element(mut entry, 0xe0, inner.view_of())
+        }
+        element(mut list, 0xae, entry.view_of())
+    }
+    let out = std.bytes.Bytes.new()
+    element(mut out, 0x1a45dfa3, ebml.view_of())
+    put_id(mut out, 0x18538067)
+    out.push_u64_be(0x01ff_ffff_ffff_ffff) // the length is not known
+    element(mut out, 0x1549a966, info.view_of())
+    element(mut out, 0x1654ae6b, list.view_of())
+    out.into_vec()
+}
+
+/// What comes before the `n` bytes of a packet. Every packet is a cluster of its own, so that nothing has to wait.
+pub fn packet_head(mut out: std.bytes.Bytes, track: u64, ticks: u64, key: bool, n: u64) {
+    out.clear()
+    put_id(mut out, 0x1f43b675)
+    put_length(mut out, 17 + 9 + 4 + n)
+    number(mut out, 0xe7, ticks)
+    put_id(mut out, 0xa3)
+    put_length(mut out, 4 + n)
+    out.push_byte((0x80 | track).to_u8())
+    out.push_u16_be(0)
+    out.push_byte(if key { 0x80 } else { 0 })
+}

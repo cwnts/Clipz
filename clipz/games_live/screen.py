@@ -10,7 +10,6 @@ from __future__ import annotations
 import math
 import re
 import secrets
-import shutil
 import statistics
 import subprocess
 import tempfile
@@ -21,7 +20,7 @@ from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
-from .. import ffbuffer, sysinfo
+from .. import ffbuffer, linux_capture, recorder, sysinfo
 from ..config import data_dir, load_config
 from ..tools import probe_media
 from . import Cue, configured_games, settings_for
@@ -228,7 +227,7 @@ def _ways(cfg: dict[str, Any]) -> list[tuple[list[str], list[str], list[str]]]:
         width, height = 1280, 720
     size = f"{width}x{height}"
     piped = ["-fflags", "nobuffer", "-flags", "low_delay", "-threads", "1", "-analyzeduration", "0", "-probesize", "32768"]
-    if sysinfo.IS_LINUX and shutil.which("gpu-screen-recorder") and rec.get("backend", "auto") in ("auto", "gsr"):
+    if sysinfo.IS_LINUX and recorder.uses_gsr(cfg):
         command = ["gpu-screen-recorder", "-w", str(rec.get("capture_target", "screen")), "-f", str(_RATE), "-c", "flv"]
         command += ["-cursor", "no", "-s", size]
         return [(command, [*piped, "-f", "flv", "-i", "pipe:0"], [])]
@@ -237,8 +236,12 @@ def _ways(cfg: dict[str, Any]) -> list[tuple[list[str], list[str], list[str]]]:
     }}
     ways: list[tuple[list[str], list[str], list[str]]] = []
     for method in ffbuffer.capture_methods(cfg):
-        if method == "qt_wayland":
+        if method in ("qt_wayland", linux_capture.PORTAL):
             continue  # a second capture would ask the user again which screen to share
+        if method == linux_capture.KDE:
+            plain = [word for word in linux_capture.build_command(calm, method) if word != "--raw"]
+            ways.append(([*plain, "--raw"], [*piped, "-f", "matroska", "-i", "pipe:0"], []))
+            continue
         if method == "screencapturekit":
             ways.append((ffbuffer.build_helper_command(calm), [*piped, "-f", "matroska", "-i", "pipe:0"], []))
         else:
@@ -273,7 +276,7 @@ class Listener(Source):
                     self.problem = missing = str(exc)
             ways = _ways(cfg) if cues else []
             if cues and not ways:
-                self.problem = "To look for pictures on this desktop, Clipz needs gpu-screen-recorder."
+                self.problem = "Clipz can only look for pictures on this desktop with gpu-screen-recorder."
             while ways and not self.stopping.is_set():
                 capture, source, filters = ways[0]
                 search = _ffmpeg(["-t", str(_SLICE), *source], filters, chains)
@@ -306,7 +309,7 @@ class Listener(Source):
         with self._starting:
             if self.stopping.is_set():
                 return
-            pipes = dict(_PIPES) if last else {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL}
+            pipes = dict(_PIPES) if last else {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL}
             if self._programs:
                 pipes["stdin"] = self._programs[-1].stdout
             self._programs.append(subprocess.Popen(command, cwd=folder, **pipes, **sysinfo.no_window_kwargs()))
@@ -323,8 +326,9 @@ class Listener(Source):
             except subprocess.TimeoutExpired:
                 program.kill()
                 program.wait()
-            if program.stdout:
-                program.stdout.close()
+            for pipe in (program.stdin, program.stdout):
+                if pipe:
+                    pipe.close()
 
     def stop(self) -> None:
         super().stop()

@@ -1,0 +1,416 @@
+// Records the screen and the sound and writes them to standard output as one live Matroska stream, until standard input
+// closes. Clipz starts it, and ffmpeg cuts the stream into the replay buffer.
+namespace recorder
+
+/// A still screen sends no pictures. Then the last one goes out again this often, so that the video keeps its time.
+const STILL: u64 = 250_000_000
+/// How often a picture comes that stands on its own. The replay buffer can only cut there.
+const KEY: u64 = 2_000_000_000
+const SECOND: u64 = 1_000_000_000
+
+struct Options {
+    /// "": the main one
+    screen: str = ""
+    node: u64 = 0
+    test_picture: bool = false
+    check: bool = false
+    width: u64 = 0
+    height: u64 = 0
+    fps: u64 = 60
+    hevc: bool = false
+    kbps: u64 = 20000
+    quality: u64 = 0
+    effort: u64 = 3
+    raw: bool = false
+    cursor: bool = true
+    sounds: Vec<str>
+}
+
+fn number_of(s: str) -> u64 fails { Trouble } {
+    std.num.parse_u64(s) catch { _ => fail .Fatal { why: "$s is not a number" } }
+}
+
+pub fn read_options(words: [str]) -> Options fails { Trouble } {
+    let o = Options { sounds: Vec<str>.new() }
+    let i = 0u64
+    while i < words.len() {
+        let word = words[i]
+        i += 1
+        if word == "--check" { o.check = true }
+        else if word == "--test" { o.test_picture = true }
+        else if word == "--hevc" { o.hevc = true }
+        else if word == "--raw" { o.raw = true }
+        else if word == "--no-cursor" { o.cursor = false }
+        else {
+            if i >= words.len() { fail .Fatal { why: "$word needs a value" } }
+            let value = words[i].clone()
+            i += 1
+            if word == "--screen" { o.screen = value }
+            else if word == "--node" { o.node = number_of(value)? }
+            else if word == "--fps" { o.fps = number_of(value)? }
+            else if word == "--kbps" { o.kbps = number_of(value)? }
+            else if word == "--quality" { o.quality = number_of(value)? }
+            else if word == "--effort" { o.effort = number_of(value)? }
+            else if word == "--sound" { o.sounds.push(value) }
+            else if word == "--size" {
+                let sides = std.text.split(value, "x")
+                if sides.len() != 2 { fail .Fatal { why: "$value is not a size" } }
+                o.width = number_of(sides[0])? / 2 * 2
+                o.height = number_of(sides[1])? / 2 * 2
+            } else { fail .Fatal { why: "$word is not known" } }
+        }
+    }
+    if o.fps < 1 || o.fps > 500 || o.kbps < 100 || o.kbps > 2_000_000 || o.quality > 51 || o.width > 8192 || o.height > 8192 {
+        fail .Fatal { why: "a value is out of range" }
+    }
+    o
+}
+
+/// The size of the video for a screen of this size.
+pub fn video_size(o: Options, width: u64, height: u64) -> (u64, u64) {
+    if o.width > 0 && o.height > 0 { return (o.width, o.height) }
+    let most = if o.hevc || o.raw { 8192u64 } else { 4096 } // H.264 encoders stop here
+    if width <= most && height <= most { return ((width + 1) / 2 * 2, (height + 1) / 2 * 2) }
+    let (_, _, w, h) = fit(width, height, most, most)
+    (w / 2 * 2, h / 2 * 2)
+}
+
+/// When the picture after this one may come. Early ones pass a little, yet on average the rate stays.
+pub fn next_due(due: u64, at: u64, interval: u64) -> u64 {
+    if due + interval > at { due + interval } else { at + interval }
+}
+
+/// How many pairs of samples to fill in (or to leave out, if `false`) so that the sound fits the clock again.
+pub fn sound_gap(elapsed_ns: u64, pairs: u64) -> (bool, u64) {
+    let expected = elapsed_ns / 1000 * 48 / 1000
+    if expected > pairs + 4800 { (true, expected - pairs) }
+    else if pairs > expected + 4800 { (false, pairs - expected) }
+    else { (true, 0) }
+}
+
+/// Everything that writes. Nothing else may touch standard output.
+struct Out { room: u64, head: std.bytes.Bytes }
+
+fn put(at: u64, n: u64) needs { C } {
+    let done = 0u64
+    while done < n {
+        let wrote = C.write(1, at + done, n - done)
+        if wrote <= 0 { C.leave(0) } // ffmpeg is gone, and with it the reason to record
+        done += wrote.to_u64()
+    }
+}
+
+fn put_packet(mut out: Out, track: u64, ticks: u64, key: bool, at: u64, n: u64) needs { C } {
+    packet_head(mut out.head, track, ticks, key, n)
+    C.copy_in(out.room, out.head.view_of(), out.head.len())
+    put(out.room, out.head.len())
+    put(at, n)
+}
+
+/// Turns what the texture shows into video: with NVIDIA's encoder, or as plain pixels for ffmpeg to encode.
+enum Encoder { Nvidia { it: Nvenc }, Plain { room: u64, size: u64 } }
+
+fn open_encoder(o: Options, gpu: Gpu) -> Encoder needs { std.Unsafe, C, At } fails { Trouble } {
+    if o.raw {
+        let size = gpu.width * gpu.height * 3 / 2
+        return .Plain { room: C.calloc(1, size), size }
+    }
+    let s = Settings {
+        width: gpu.width, height: gpu.height, fps: o.fps, hevc: o.hevc
+        bits: o.kbps * 1000, quality: o.quality, effort: o.effort
+    }
+    .Nvidia { it: open_nvenc(s, gpu.out)? }
+}
+
+fn put_picture(mut out: Out, encoder: Encoder, gpu: Gpu, ticks: u64, key: bool) needs { std.Unsafe, C, At } fails { Trouble } {
+    match encoder {
+        .Nvidia { it } => {
+            let p = encode(it, ticks, key)?
+            put_packet(mut out, 1, ticks, p.key, p.at, p.length)
+            release(it)?
+        }
+        .Plain { room, size } => {
+            read_back(gpu, room)
+            put_packet(mut out, 1, ticks, true, room, size)
+        }
+    }
+}
+
+fn put_header(mut out: Out, o: Options, encoder: Encoder, gpu: Gpu) needs { std.Unsafe, C, At } fails { Trouble } {
+    let tracks = Vec<Track>.new()
+    match encoder {
+        .Nvidia { it } => {
+            let codec = if o.hevc { "V_MPEGH/ISO/HEVC" } else { "V_MPEG4/ISO/AVC" }
+            tracks.push(Track { codec, private: parameter_sets(it)?, width: gpu.width, height: gpu.height, fps: o.fps })
+        }
+        .Plain { .. } => tracks.push(Track { codec: "V_UNCOMPRESSED", private: Vec<u8>.new(), width: gpu.width, height: gpu.height, fps: o.fps })
+    }
+    for _ in 0..o.sounds.len() { tracks.push(Track { codec: "A_PCM/INT/LIT", private: Vec<u8>.new(), channels: 2 }) }
+    let bytes = header(tracks)
+    let at = in_c(bytes)
+    put(at, bytes.len())
+    C.free(at)
+}
+
+/// A source of sound and how much of it went out.
+struct Sound { notes: u64, read: u64 = 0, pairs: u64 = 0 }
+
+fn put_silence(mut out: Out, mut sound: Sound, track: u64, pairs: u64, silence: u64) needs { C } {
+    let left = pairs
+    while left > 0 {
+        let n = std.num.min(left, 4800)
+        put_packet(mut out, track, sound.pairs * 10 / 48, true, silence, n * 4)
+        sound.pairs += n
+        left -= n
+    }
+}
+
+/// Sends the sound that arrived since the last time. The caller holds the lock.
+fn put_sound(mut out: Out, mut sound: Sound, track: u64, start: u64, at: u64, room: u64, silence: u64) needs { std.Unsafe, C } {
+    let written = get64(sound.notes + WRITTEN)
+    if written > sound.read + RING_SIZE { sound.read = written - RING_SIZE }
+    let n = written - sound.read
+    if n == 0 {
+        // Nothing plays, or there is no such device at the moment.
+        if at > start + 300_000_000 {
+            let (missing, pairs) = sound_gap(at - start - 200_000_000, sound.pairs)
+            if missing { put_silence(mut out, mut sound, track, pairs, silence) }
+        }
+        return
+    }
+    let last = get64(sound.notes + WRITTEN_AT)
+    let (missing, pairs) = sound_gap(if last > start { last - start } else { 0 }, sound.pairs + n / 4)
+    if missing { put_silence(mut out, mut sound, track, pairs, silence) }
+    let skip = if missing { 0 } else { std.num.min(pairs * 4, n) }
+    copy_sound(sound.notes, sound.read + skip, room, n - skip)
+    sound.read = written
+    if n > skip { put_packet(mut out, track, sound.pairs * 10 / 48, true, room, n - skip) }
+    sound.pairs += (n - skip) / 4
+}
+
+/// Pictures that were imported, by the buffer they came in.
+struct Imported { buffer: u64, texture: u64 }
+
+/// Draws a buffer of the stream for the encoder. False if it holds no picture. The caller holds the lock.
+fn draw(gpu: Gpu, notes: u64, buffer: u64, mut known: Vec<Imported>, upload: u64) -> bool needs { std.Unsafe, C, At } fails { Trouble } {
+    let format = value_of(notes + POD, recorder.spa.VIDEO_FORMAT) ?? 0
+    let size = value_of(notes + POD, recorder.spa.VIDEO_SIZE) ?? 0
+    let width = size & 0xffff_ffff
+    let height = size >> 32
+    let holder = get64(buffer)
+    let count = get32(holder + recorder.spa.BUFFER_DATAS).to_u64()
+    let data = get64(holder + recorder.spa.BUFFER_DATA)
+    if count == 0 || width == 0 || height == 0 { return false }
+    let chunk = get64(data + recorder.spa.DATA_CHUNK)
+    if get32(chunk + recorder.spa.CHUNK_FLAGS).to_u64() & recorder.spa.CHUNK_CORRUPTED != 0 { return false }
+    let stride = get32(chunk + recorder.spa.CHUNK_STRIDE).to_u64()
+
+    if get32(data + recorder.spa.DATA_TYPE).to_u64() != recorder.spa.DATA_DMABUF {
+        let from = get64(data + recorder.spa.DATA_ADDRESS)
+        let offset = get32(chunk + recorder.spa.CHUNK_OFFSET).to_u64()
+        if from == 0 || stride < width * 4 || offset + stride * height > get32(data + recorder.spa.DATA_MAX).to_u64() { return false }
+        C.gl_bind_texture(0x0de1, upload.to_u32())
+        C.gl_pixel_store(0x0cf2, (stride / 4).to_i32())
+        let order = if format == recorder.spa.RGBX || format == recorder.spa.RGBA { 0x1908u32 } else { 0x80e1 }
+        C.gl_image(0x0de1, 0, 0x8058, width.to_i32(), height.to_i32(), 0, order, 0x1401, from + offset)
+        convert(gpu, upload, width, height)
+        return true
+    }
+
+    let texture = 0u64
+    for i in 0..known.len() { if known[i].buffer == buffer { texture = known[i].texture } }
+    if texture == 0 {
+        let planes = Vec<Plane>.new()
+        for i in 0..count {
+            let one = data + i * recorder.spa.DATA_SIZE
+            let its = get64(one + recorder.spa.DATA_CHUNK)
+            planes.push(Plane {
+                fd: get32(one + recorder.spa.DATA_FD).to_u64()
+                offset: get32(its + recorder.spa.CHUNK_OFFSET).to_u64()
+                stride: get32(its + recorder.spa.CHUNK_STRIDE).to_u64()
+            })
+        }
+        let modifier = value_of(notes + POD, recorder.spa.VIDEO_MODIFIER) ?? NO_MODIFIER
+        texture = import_picture(gpu, fourcc_of(format), width, height, modifier, planes)
+        if texture == 0 { fail .Fatal { why: "the graphics card cannot read the screen's picture" } }
+        known.push(Imported { buffer, texture })
+    }
+    convert(gpu, texture, width, height)
+    true
+}
+
+/// When the picture was on the screen, if the buffer says so, else `at`.
+fn shown_at(buffer: u64, at: u64) -> u64 needs { std.Unsafe } {
+    let holder = get64(buffer)
+    for i in 0..get32(holder + recorder.spa.BUFFER_METAS).to_u64() {
+        let meta = get64(holder + recorder.spa.BUFFER_META) + i * recorder.spa.META_SIZE
+        if get32(meta + recorder.spa.META_KIND).to_u64() == recorder.spa.META_HEADER {
+            let time = get64(get64(meta + recorder.spa.META_DATA) + recorder.spa.HEADER_TIME)
+            if time <= at && at - time < SECOND / 2 { return time }
+        }
+    }
+    at
+}
+
+fn wait_until(loop_: u64, at: u64, scratch: u64) needs { std.Unsafe, C } {
+    let from = now(scratch)
+    if at <= from { return }
+    C.pw_deadline(loop_, scratch, (at - from).to_i64())
+    let _ = C.pw_wait(loop_, scratch)
+}
+
+fn record(o: Options, wayland: str) needs { std.Unsafe, C, At } fails { Trouble } {
+    let scratch = C.calloc(1, 4096)
+    C.fcntl(1, 1031, 1 << 20) // room for a second of video in the pipe, in case ffmpeg is busy
+    let (desktop, node) = if o.node > 0 { (Wayland { fd: -1, room: 0 }, o.node) } else { share_screen(wayland, o.screen, o.cursor)? }
+
+    // Negotiation needs the graphics card before the size of the screen is known. The encoder's picture follows.
+    let display = open_display(scratch)?
+    C.pw_init(0, 0)
+    let loop_ = C.pw_loop_new(c"clipz", 0)
+    if loop_ == 0 || C.pw_loop_start(loop_) < 0 { fail .Fatal { why: "PipeWire is not available" } }
+    C.pw_lock(loop_)
+    let video = open_video(loop_, display, node, o.fps)?
+    let sounds = Vec<Sound>.new()
+    for i in 0..o.sounds.len() { sounds.push(Sound { notes: open_sound(loop_, o.sounds[i])? }) }
+
+    let out = Out { room: C.calloc(1, 4096), head: std.bytes.Bytes.new() }
+    let sound_room = C.calloc(1, RING_SIZE)
+    let silence = C.calloc(4800, 4)
+    let interval = SECOND / o.fps
+    let began = now(scratch)
+
+    // The first format tells the size of the screen.
+    while get32(video + FORMATS) == 0 {
+        if get32(video + STATE) == FAILED || now(scratch) > began + 10 * SECOND { fail .Fatal { why: "the screen sends no picture" } }
+        wait_until(loop_, now(scratch) + STILL, scratch)
+    }
+    let first = value_of(video + POD, recorder.spa.VIDEO_SIZE) ?? 0
+    let (width, height) = video_size(o, first & 0xffff_ffff, first >> 32)
+    let gpu = open_gpu(display, width, height)?
+    let encoder = open_encoder(o, gpu)?
+    put_header(mut out, o, encoder, gpu)?
+
+    let upload = new_texture(scratch)
+    let known = Vec<Imported>.new()
+    let formats = 0u32
+    let removed = 0u32
+    let held = 0u64
+    let start = 0u64
+    let last = 0u64 // time of the last picture in the video
+    let sent = 0u64 // when it went out
+    let key_at = 0u64
+    let due = 0u64
+    loop {
+        if readable(0, scratch) { break }
+        if desktop.fd >= 0 && !still_there(desktop) { fail .Fatal { why: "the desktop is gone" } }
+        let state = get32(video + STATE)
+        if state == FAILED || (start > 0 && state == UNCONNECTED) {
+            if o.node > 0 { fail .Unshared }
+            fail .Fatal { why: "the screen is gone" }
+        }
+        if get32(video + FORMATS) != formats || get32(video + REMOVED) != removed {
+            if get32(video + REMOVED) != removed { held = 0 }
+            if get32(video + FORMATS) != formats { accept_format(video) }
+            formats = get32(video + FORMATS)
+            removed = get32(video + REMOVED)
+            for i in 0..known.len() { drop_texture(gpu, known[i].texture) }
+            known.clear()
+        }
+        let fresh = newest(video)
+        if fresh != 0 {
+            if held != 0 { give_back(video, held) }
+            held = fresh
+        }
+        let at = now(scratch)
+        if start == 0 && at > began + 10 * SECOND { fail .Fatal { why: "the screen sends no picture" } }
+
+        let stamp = 0u64
+        if held != 0 && at + interval / 4 >= due {
+            if draw(gpu, video, held, mut known, upload)? {
+                stamp = shown_at(held, at)
+                due = next_due(due, at, interval)
+            } else {
+                give_back(video, held)
+                held = 0
+            }
+        } else if start > 0 && at >= sent + STILL { stamp = at }
+
+        if stamp > 0 {
+            if start == 0 {
+                start = stamp
+                for i in 0..sounds.len() { sounds[i].read = get64(sounds[i].notes + WRITTEN) }
+            }
+            if stamp < last + TICK { stamp = last + TICK }
+            let key = key_at == 0 || stamp >= key_at + KEY
+            if key { key_at = stamp }
+            last = stamp
+            sent = at
+            C.pw_unlock(loop_)
+            put_picture(mut out, encoder, gpu, (stamp - start) / TICK, key)?
+            C.pw_lock(loop_)
+            if held != 0 && get32(video + REMOVED) == removed { give_back(video, held) }
+            held = 0
+        }
+        if start > 0 { for i in 0..sounds.len() { put_sound(mut out, mut sounds[i], i + 2, start, at, sound_room, silence) } }
+        if stamp > 0 { continue } // something may have come meanwhile
+        let wake = if start > 0 { sent + STILL } else { at + STILL }
+        wait_until(loop_, if held != 0 { std.num.min(due - interval / 4, wake) } else { wake }, scratch)
+    }
+    C.pw_unlock(loop_)
+    if encoder is .Nvidia { it } { close_nvenc(it) }
+}
+
+/// A moving picture of its own, to see whether the graphics card and its encoder work.
+fn record_test(o: Options) needs { std.Unsafe, C, At } fails { Trouble } {
+    let gpu = open_gpu(open_display(C.calloc(1, 64))?, if o.width > 0 { o.width } else { 1920 }, if o.height > 0 { o.height } else { 1080 })?
+    let encoder = open_encoder(o, gpu)?
+    let out = Out { room: C.calloc(1, 4096), head: std.bytes.Bytes.new() }
+    put_header(mut out, o, encoder, gpu)?
+    let pixels = C.calloc(256 * 144, 4)
+    let source = new_texture(gpu.scratch)
+    for frame in 0..o.fps * 4 {
+        if readable(0, gpu.scratch) { break }
+        for i in 0..256 * 144u64 {
+            put32(pixels + i * 4, (((i + frame) % 256) << 16) | ((i / 256 * 255 / 143) << 8) | (if i % 256 / 32 % 2 == 0 { 255 } else { 0 }))
+        }
+        C.gl_bind_texture(0x0de1, source.to_u32())
+        C.gl_image(0x0de1, 0, 0x8058, 256, 144, 0, 0x80e1, 0x1401, pixels)
+        convert(gpu, source, 256, 144)
+        put_picture(mut out, encoder, gpu, frame * 10000 / o.fps, frame % (o.fps * 2) == 0)?
+    }
+    if encoder is .Nvidia { it } { close_nvenc(it) }
+}
+
+/// Says what works here: the words `nvenc` and `kde`, each only if it does.
+fn check(wayland: str) -> str needs { std.Unsafe, C, At } fails { Trouble } {
+    let gpu = open_gpu(open_display(C.calloc(1, 64))?, 1280, 720)?
+    let found = "gl"
+    let s = Settings { width: 1280, height: 720, fps: 60, hevc: false, bits: 8_000_000, quality: 0, effort: 1 }
+    let works = try { close_nvenc(open_nvenc(s, gpu.out)?); true } catch { _ => false }
+    if works { found = "$found nvenc" }
+    let shared = try { let _ = share_screen(wayland, "", true)?; true } catch { _ => false }
+    if shared { found = "$found kde" }
+    found
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let folder = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let name = std.sys.Env.var("WAYLAND_DISPLAY") ?? "wayland-0"
+    let wayland = if std.text.starts_with(name, "/") { name } else { "$folder/$name" }
+    let words = std.os.args()
+    provide { std.Unsafe, C, At } {
+        let code = try {
+            let o = read_options(words)?
+            if o.check { std.sys.Stdio.write_out("${check(wayland)?}\n")? }
+            else if o.test_picture { record_test(o)? }
+            else { record(o, wayland)? }
+            0
+        } catch {
+            Trouble.Fatal { why } => { std.sys.Stdio.write_err_bytes("clipz-capture: $why\n")?; 1 }
+            Trouble.Unshared => 77 // what Clipz understands as "the user said no"
+            _ => ?
+        }
+        C.leave(code) // NVIDIA's driver hangs when it is unloaded the normal way
+    }
+}

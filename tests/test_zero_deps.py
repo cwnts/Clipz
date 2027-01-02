@@ -443,6 +443,7 @@ class TestZeroDepHelpers(unittest.TestCase):
             mock.patch.object(sysinfo, "IS_MACOS", False),
             mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ""}),
             mock.patch("clipz.qt_capture.can_capture_wayland", return_value=True),
+            mock.patch("clipz.linux_capture.abilities", return_value=frozenset()),
             mock.patch("shutil.which", side_effect=lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None),
             mock.patch.object(ffbuffer, "choose_video_encoder", return_value="libx264"),
         ):

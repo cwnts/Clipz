@@ -1,0 +1,151 @@
+// Asks KDE for a screen over the Wayland socket itself. No question appears, because KWin knows this program from its
+// desktop file. Other desktops hand out their screen through the portal, which the app talks to.
+namespace recorder
+
+@derive(Copy)
+pub struct Wayland { fd: i32, room: u64 }
+
+/// A request: to which object, which of its functions, and the arguments.
+pub fn request(object_id: u64, opcode: u64, arguments: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(object_id.to_u32())
+    out.push_u32_le((((arguments.len() + 8) << 16) | opcode).to_u32())
+    out.push_bytes(arguments)
+    out.into_vec()
+}
+
+/// The arguments of the registry's `bind`.
+pub fn binding(name: u64, interface: str, version: u64, id: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(name.to_u32())
+    out.push_u32_le((interface.len() + 1).to_u32())
+    out.push_bytes(interface)
+    out.push_byte(0)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+    out.push_u32_le(version.to_u32())
+    out.push_u32_le(id.to_u32())
+    out.into_vec()
+}
+
+priv fn numbers(values: [u64]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..values.len() { out.push_u32_le(values[i].to_u32()) }
+    out.into_vec()
+}
+
+priv fn send(w: Wayland, message: [u8]) needs { C } fails { Trouble } {
+    let at = in_c(message)
+    defer { C.free(at) }
+    if C.write(w.fd, at, message.len()) != message.len().to_i64() { fail .Fatal { why: "the desktop closed the connection" } }
+}
+
+priv fn read_all(w: Wayland, at: u64, n: u64) needs { C } fails { Trouble } {
+    let have = 0u64
+    while have < n {
+        let got = C.read(w.fd, at + have, n - have)
+        if got <= 0 { fail .Fatal { why: "the desktop closed the connection" } }
+        have += got.to_u64()
+    }
+}
+
+/// An event of the compositor. Its arguments lie at `room + 8`.
+@derive(Copy)
+struct Event { from: u64, opcode: u64, end: u64 }
+
+fn next_event(w: Wayland) -> Event needs { std.Unsafe, C } fails { Trouble } {
+    read_all(w, w.room, 8)?
+    let word = get32(w.room + 4).to_u64()
+    let size = word >> 16
+    if size < 8 { fail .Fatal { why: "the desktop sent nonsense" } }
+    read_all(w, w.room + 8, size - 8)?
+    if get32(w.room) == 1 && word & 0xffff == 0 { fail .Fatal { why: "the desktop refused a request" } }
+    Event { from: get32(w.room).to_u64(), opcode: word & 0xffff, end: w.room + size }
+}
+
+/// The text whose length is at `at`, without its final zero.
+fn text_at(at: u64, end: u64) -> str needs { std.Unsafe } {
+    let n = get32(at).to_u64()
+    let bytes = Vec<u8>.new()
+    if n > 0 && at + 4 + n <= end { for i in 0..n - 1 { bytes.push(get8(at + 4 + i)) } }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn open_wayland(path: str) -> Wayland needs { std.Unsafe, C } fails { Trouble } {
+    let fd = C.socket(1, 1 | 0x80000, 0)
+    if path.len() > 107 { fail .Fatal { why: "no Wayland desktop" } }
+    let address = C.calloc(1, 110)
+    defer { C.free(address) }
+    put16(address, 1)
+    C.copy_in(address + 2, path, path.len())
+    if C.connect(fd, address, 110) != 0 { fail .Fatal { why: "no Wayland desktop" } }
+    Wayland { fd, room: C.calloc(1, 65536) }
+}
+
+/// The PipeWire node of a screen: the one called `wanted`, or the main one.
+pub fn share_screen(path: str, wanted: str, cursor: bool) -> (Wayland, u64) needs { std.Unsafe, C } fails { Trouble } {
+    let w = open_wayland(path)?
+    send(w, request(1, 1, numbers([2])))?
+    send(w, request(1, 0, numbers([3])))?
+    let next = 4u64 // Wayland wants the ids of new objects without gaps
+    let screens = Vec<u64>.new()
+    let order = 0u64
+    let sharing = 0u64
+    loop {
+        let event = next_event(w)?
+        if event.from == 3 { break }
+        if event.from != 2 || event.opcode != 0 { continue }
+        let name = get32(w.room + 8).to_u64()
+        let interface = text_at(w.room + 12, event.end)
+        let version = if interface == "wl_output" { 4u64 } else { 1 }
+        if get32(event.end - 4).to_u64() < version { continue }
+        if interface == "wl_output" { screens.push(next) }
+        else if interface == "kde_output_order_v1" { order = next }
+        else if interface == "zkde_screencast_unstable_v1" { sharing = next }
+        else { continue }
+        send(w, request(2, 0, binding(name, interface, version, next)))?
+        next += 1
+    }
+    if sharing == 0 || screens.len() == 0 { fail .Fatal { why: "this desktop does not share its screen directly" } }
+
+    let answered = next
+    send(w, request(1, 0, numbers([answered])))?
+    let first = ""
+    let chosen = if wanted == "" { screens[0] } else { 0 }
+    let names = Vec<str>.new()
+    for _ in 0..screens.len() { names.push("") }
+    loop {
+        let event = next_event(w)?
+        if event.from == answered { break }
+        if order != 0 && event.from == order && event.opcode == 0 && first == "" { first = text_at(w.room + 8, event.end) }
+        for i in 0..screens.len() {
+            if event.from == screens[i] && event.opcode == 4 { names[i] = text_at(w.room + 8, event.end) }
+        }
+    }
+    let name = if wanted == "" { first } else { wanted }
+    for i in 0..screens.len() { if names[i] == name { chosen = screens[i] } }
+    if chosen == 0 { fail .Fatal { why: "there is no screen called $wanted" } }
+
+    let stream = answered + 1
+    send(w, request(sharing, 0, numbers([stream, chosen, if cursor { 2 } else { 1 }])))?
+    loop {
+        let event = next_event(w)?
+        if event.from != stream { continue }
+        if event.opcode == 1 { return (w, get32(w.room + 8).to_u64()) }
+        fail .Fatal { why: "the desktop does not share this screen" }
+    }
+}
+
+/// Throws away what the compositor says, which would otherwise pile up. False once it is gone.
+pub fn still_there(w: Wayland) -> bool needs { std.Unsafe, C } {
+    while readable(w.fd, w.room) {
+        if C.read(w.fd, w.room + 8, 32768) <= 0 { return false }
+    }
+    true
+}
+
+/// Whether there is something to read, or nobody at the other end any more.
+pub fn readable(fd: i32, scratch: u64) -> bool needs { std.Unsafe, C } {
+    put32(scratch, fd.to_u32().to_u64())
+    put32(scratch + 4, 1)
+    C.poll(scratch, 1, 0) > 0
+}

@@ -38,10 +38,16 @@ class TestPackaging(unittest.TestCase):
 
     def test_the_arch_package_depends_on_what_the_app_imports(self) -> None:
         recipe = _read("PKGBUILD")
-        for package in ("python-pyqt6", "qt6-svg", "qt6-multimedia", "layer-shell-qt", "gpu-screen-recorder", "ffmpeg"):
+        for package in ("python-pyqt6", "qt6-svg", "qt6-multimedia", "layer-shell-qt", "libpipewire", "ffmpeg"):
             self.assertIn(f"'{package}'", recipe)
             self.assertIn(package, _read("install-clipz.sh"))
         self.assertIn("OFL.txt", recipe)
+
+    def test_every_linux_package_brings_the_recorder(self) -> None:
+        for path in ("PKGBUILD", "install-clipz.sh", "packaging/linux/build-appimage.sh"):
+            self.assertIn("packaging/linux/build-recorder.sh", _read(path), path)
+            self.assertIn("recorder/build/clipz-capture", _read(path), path)
+        self.assertRegex(_read("packaging/linux/build-recorder.sh"), r"\nSHA256=[0-9a-f]{64}\n")
 
     def test_the_fonts_ship_with_their_licence(self) -> None:
         self.assertEqual(len(list(FONTS.glob("*.ttf"))), 4)
@@ -68,7 +74,7 @@ class TestPackaging(unittest.TestCase):
     def test_the_notices_name_everything_that_is_included(self) -> None:
         notices = _read("THIRD_PARTY_NOTICES.md")
         for name in ("Fira Sans", "SIL Open", "Qt 6", "PyQt6", "FFmpeg", "Python Software Foundation", "PyInstaller",
-                     "type2-runtime", "LayerShellQt", "gpu-screen-recorder"):  # fmt: skip
+                     "type2-runtime", "LayerShellQt", "Blood", "gpu-screen-recorder"):  # fmt: skip
             self.assertIn(name, notices)
         for url, _checksum in _load("packaging/fetch_ffmpeg.py").BUILDS.values():
             build = url.split("/releases/download/")[1].split("/")[0]

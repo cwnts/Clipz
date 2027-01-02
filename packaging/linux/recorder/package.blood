@@ -1,0 +1,12 @@
+Package {
+    name: "recorder"
+    version: "4.0.0"
+    entry: "recorder.main"
+    ffi: Ffi {
+        symbols: [
+            "calloc", "free", "memcpy", "read", "write", "poll", "fcntl", "clock_gettime", "socket", "connect", "close", "_exit", "dlopen", "dlsym",
+            "egl*", "gl*", "pw_*", "clipz_on_*", "@indirect",
+        ]
+        linux: Link { libs: ["EGL", "GL", "pipewire-0.3"] }
+    }
+}

@@ -8,7 +8,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from . import macos, sysinfo
+from . import linux_capture, macos, sysinfo
 from .detector import detect_active_context
 from .recorder import read_recorder_pid
 
@@ -48,16 +48,20 @@ def _os_name() -> str:
 
 
 def _recorder_lines(cfg: dict[str, Any]) -> list[str]:
-    from .recorder import recorder_unavailable_reason
+    from .recorder import recorder_unavailable_reason, uses_gsr
 
     problem = recorder_unavailable_reason(cfg)
     if problem:
         return [f"  NOT AVAILABLE: {problem}"]
-    if sysinfo.IS_LINUX and shutil.which("gpu-screen-recorder"):
+    if uses_gsr(cfg):
         return ["  gpu-screen-recorder, with the replay buffer in memory"]
     from .ffbuffer import capture_methods, choose_video_encoder
 
     methods = capture_methods(cfg)
+    if methods[0] in linux_capture.METHODS:
+        how = "encoding on the graphics card" if linux_capture.encodes() else "with ffmpeg encoding"
+        asks = ". The desktop asks once which screen to share" if methods[0] == linux_capture.PORTAL else ""
+        return [f"  Clipz's own recorder, {how}{asks}"]
     lines = [f"  ffmpeg, capturing with {' or '.join(methods)}"]
     if methods[0] != "screencapturekit":
         lines.append(f"  Video encoder: {choose_video_encoder()}")
@@ -125,7 +129,8 @@ def _dependencies() -> list[tuple[str, bool, str]]:
         )
         return [("ffmpeg", True, hint), ("ffprobe", True, hint), *extra]
     return [
-        ("gpu-screen-recorder", False, "optional zero-copy GPU recorder (built-in fallback available)"),
+        (linux_capture.HELPER, False, "part of Clipz: records the screen on Wayland"),
+        ("gpu-screen-recorder", False, "optional: records X11 desktops, and AMD and Intel graphics, with less work"),
         ("ffmpeg", True, "bundled in AppImage and self-contained installs"),
         ("ffprobe", True, "bundled in AppImage and self-contained installs"),
         ("notify-send", False, "optional (built-in DBus notifications active)"),
@@ -220,7 +225,7 @@ def run_doctor(cfg: dict[str, Any]) -> str:
     lines += ["", "Programs:"]
     missing: list[str] = []
     for binary, required, hint in _dependencies():
-        found = shutil.which(binary)
+        found = linux_capture.helper_path() if binary == linux_capture.HELPER else shutil.which(binary)
         state = "found" if found else ("MISSING" if required else "optional")
         lines.append(f"  - {binary:<22} {state:<10} {found or hint}")
         if required and not found:
@@ -228,6 +233,6 @@ def run_doctor(cfg: dict[str, Any]) -> str:
 
     lines += ["", "Hotkeys:", *_hotkey_lines(cfg, compositor)]
     if missing:
-        packages = "sudo pacman -S --needed gpu-screen-recorder ffmpeg libnotify"
+        packages = "sudo pacman -S --needed ffmpeg libnotify"
         lines += ["", "To fix this:", f"  {packages if sysinfo.IS_LINUX else sysinfo.ffmpeg_install_hint()}"]
     return "\n".join(lines)

@@ -16,7 +16,8 @@ dnf -y -q install epel-release
 dnf -y -q install python3.14 python3.14-devel binutils squashfs-tools xz findutils \
     glib2 dbus-libs fontconfig freetype libglvnd-glx libglvnd-egl pulseaudio-libs alsa-lib libwayland-client \
     libwayland-cursor libwayland-egl libxkbcommon libxkbcommon-x11 xcb-util-cursor xcb-util-image xcb-util-keysyms \
-    xcb-util-renderutil xcb-util-wm libXext libXrandr libva libdrm
+    xcb-util-renderutil xcb-util-wm libXext libXrandr libva libdrm \
+    clang pipewire-devel libglvnd-devel
 work=$(mktemp -d)
 python3.14 -m venv "$work/venv"
 python="$work/venv/bin/python"
@@ -28,6 +29,9 @@ echo "==> Building Clipz ${version}"
 "$python" packaging/make_icons.py
 "$python" -m PyInstaller --noconfirm --clean --distpath "$work/dist" --workpath "$work/build" packaging/clipz.spec
 
+echo "==> Building the screen recorder"
+packaging/linux/build-recorder.sh
+
 echo "==> Putting the AppImage together"
 appdir="$work/AppDir"
 install -d "$appdir/usr/lib" "$appdir/usr/share/applications" "$appdir/usr/share/icons/hicolor/scalable/apps" \
@@ -35,6 +39,7 @@ install -d "$appdir/usr/lib" "$appdir/usr/share/applications" "$appdir/usr/share
 cp -a "$work/dist/Clipz" "$appdir/usr/lib/clipz"
 "$python" packaging/fetch_ffmpeg.py "$appdir/usr/lib/clipz/ffmpeg"
 mv "$appdir/usr/lib/clipz/ffmpeg/LICENSE.txt" "$appdir/usr/share/licenses/clipz/ffmpeg-LICENSE.txt"
+install -m755 packaging/linux/recorder/build/clipz-capture "$appdir/usr/lib/clipz/clipz-capture"
 install -m755 packaging/linux/clipz-hook "$appdir/usr/lib/clipz/clipz-hook"
 install -m755 packaging/linux/AppRun "$appdir/AppRun"
 sed 's|@BIN_DIR@/clipz-app|AppRun|; s|@BIN_DIR@/clipz |AppRun |' share/clipz.desktop > "$appdir/clipz.desktop"

@@ -609,6 +609,9 @@ class SessionBus:
             raise DBusError(reply.error_name or "org.freedesktop.DBus.Error.Failed", detail)
         return reply.args
 
+    def fileno(self) -> int:
+        return self._sock.fileno()
+
     def close(self) -> None:
         with self._state_lock:
             self._closed = True

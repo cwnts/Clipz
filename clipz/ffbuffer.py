@@ -1,8 +1,9 @@
 """Replay buffer built on ffmpeg: a rolling ring of short segments that is stitched into a clip on demand.
 
 This is what makes Clipz work on Windows (screen capture through ddagrab/gdigrab, audio through DirectShow), on macOS
-(ScreenCaptureKit through the small clipz-audio helper, or ffmpeg's own AVFoundation capture) and on Linux/X11 systems
-without gpu-screen-recorder. Linux with gpu-screen-recorder keeps using that faster, zero-copy path (see recorder.py).
+(ScreenCaptureKit through the small clipz-audio helper, or ffmpeg's own AVFoundation capture) and on Linux (Clipz's own
+recorder on Wayland, see linux_capture.py, or x11grab). Where that recorder can't encode on the graphics card, Linux
+uses gpu-screen-recorder if it is installed (see recorder.py).
 
 The daemon also runs a tiny loopback control server so the CLI, desktop app and auto-clip engine can ask the
 daemon to save a clip, toggle continuous recording or take a screenshot (Windows has no process signals for this).
@@ -28,7 +29,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from . import macos, qt_capture, sysinfo
+from . import linux_capture, macos, qt_capture, sysinfo
 from .config import cache_dir, expand_path, recorded_fps, runtime_dir
 from .moments import clip_seconds, longest_buffer
 from .tools import probe_media
@@ -36,6 +37,7 @@ from .tools import probe_media
 SEGMENT_SECONDS = 2
 _BUFFER_NAME = "buffer"
 _NO_SCREEN = qt_capture.NO_SCREEN
+_ASKS = ("qt_wayland", linux_capture.PORTAL)  # the desktop asks the user which screen to share
 _SHARE_A_SCREEN = "Clipz was not allowed to see the screen. Start the recorder again and choose a screen to share."
 _encoder_cache: dict[str, str] = {}
 
@@ -174,8 +176,11 @@ def capture_methods(cfg: dict[str, Any]) -> list[str]:
         use_helper = str(rec.get("capture_method", "auto")) != "avfoundation" and macos.helper_path()
         return ["screencapturekit", "avfoundation"] if use_helper else ["avfoundation"]
     if sysinfo.IS_LINUX and os.environ.get("WAYLAND_DISPLAY"):
+        own = linux_capture.methods(cfg)
         if qt_capture.can_capture_wayland():
-            return ["qt_wayland"]  # x11grab would record black, because it sees no Wayland window
+            return [*own, "qt_wayland"]  # x11grab would record black, because it sees no Wayland window
+        if own:
+            return own
     return ["x11grab"]
 
 
@@ -219,8 +224,8 @@ def _mac_max_size(rec: dict[str, Any]) -> tuple[int, int]:
 
 
 def sound_inputs(cfg: dict[str, Any], method: str) -> list[tuple[str, list[str]]]:
-    """(track, input for ffmpeg) of every sound next to the picture, system audio first. ScreenCaptureKit brings its own."""
-    if method in ("custom", "screencapturekit"):
+    """(track, input for ffmpeg) of every sound next to the picture, system audio first. Some captures bring their own."""
+    if method in ("custom", "screencapturekit", *linux_capture.METHODS):
         return []
     rec = cfg.get("recorder", {})
     tracks = [str(t) for t in rec.get("audio_tracks", [])]
@@ -285,14 +290,15 @@ def build_ffmpeg_buffer_command(
     audio_codec = ["-c:a", "aac", "-b:a", f"{int(rec.get('audio_bitrate_kbps', 160))}k"]
 
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y"]
-    if method == "screencapturekit":
+    if method == "screencapturekit" or (method in linux_capture.METHODS and linux_capture.encodes()):
         # The helper has already encoded the picture and put a keyframe at the start of every segment.
         cmd += ["-f", "matroska", "-i", "pipe:0", "-map", "0:v:0", "-map", "0:a?", "-c:v", "copy", *audio_codec]
         cmd += ["-af", "aresample=async=1000"]
     else:
-        video_args, filters = _video_input(method, cfg)
+        own = method in linux_capture.METHODS  # comes as plain pixels of the right size, with its sound
+        video_args, filters = (["-f", "matroska", "-i", "pipe:0"], [_BT709]) if own else _video_input(method, cfg)
         resolution = str(rec.get("resolution", "0x0"))
-        if resolution and resolution != "0x0" and "x" in resolution and method not in ("avfoundation", "qt_wayland"):
+        if resolution and resolution != "0x0" and "x" in resolution and not own and method not in ("avfoundation", "qt_wayland"):
             filters = [*filters, "scale=" + resolution.replace("x", ":", 1)]
         filters = [*filters, "format=yuv420p"]
         sounds = sound_inputs(cfg, method) if sounds is None else sounds
@@ -304,15 +310,17 @@ def build_ffmpeg_buffer_command(
         cmd += [*video_args, *(word for _track, source in sounds for word in source), "-map", "0:v:0"]
         for index in range(len(sounds)):
             cmd += ["-map", f"{index + 1}:a:0"]
+        if own:
+            cmd += ["-map", "0:a?", "-fps_mode", "vfr"]  # a still screen stays cheap
         cmd += ["-vf", ",".join(filters)]
         cmd += _encoder_args(
             encoder, _bitrate_kbps(str(rec.get("quality", "20000"))), fps,
             bitrate_mode=str(rec.get("bitrate_mode", "cbr")), eco_mode=eco_mode,
         )
         cmd += ["-force_key_frames", f"expr:gte(t,n_forced*{SEGMENT_SECONDS})"]
-        if sounds:
+        if sounds or own:
             cmd += audio_codec
-        if sounds and method in ("avfoundation", "qt_wayland"):
+        if own or sounds and method in ("avfoundation", "qt_wayland"):
             cmd += ["-af", "aresample=async=1000"]
     wrap = math.ceil(max(ring_seconds, clip_seconds(cfg)) / SEGMENT_SECONDS) + 3
     cmd += [
@@ -337,6 +345,8 @@ def build_capture_commands(
     ffmpeg = build_ffmpeg_buffer_command(cfg, buffer_dir, method, ring_seconds=ring_seconds, sounds=sounds)
     if method == "screencapturekit":
         return [build_helper_command(cfg), ffmpeg]
+    if method in linux_capture.METHODS:
+        return [linux_capture.build_command(cfg, method), ffmpeg]
     if method == "qt_wayland":
         return [qt_capture.build_capture_command(cfg), ffmpeg]
     if any(source[-1] == "pipe:0" for _track, source in sounds):
@@ -445,12 +455,27 @@ class FFmpegReplayBuffer:
     @property
     def waiting(self) -> bool:
         """On Wayland the capture runs before the user has chosen a screen. Until then there is no picture."""
-        return self.method == "qt_wayland" and self.is_running() and not self._segments()
+        return self.method in _ASKS and self.is_running() and not self._segments()
 
     def _clear_segments(self) -> None:
         if self.buffer_dir.is_dir():
             for stale in self.buffer_dir.glob("seg_*.ts"):
                 stale.unlink(missing_ok=True)
+
+    def _ring_folder(self) -> Path:
+        """Where the ring lives: in memory if the user wants that and there is plenty, else on the disk."""
+        rec = self.cfg.get("recorder", {})
+        memory = runtime_dir()
+        if sysinfo.IS_LINUX and os.environ.get("XDG_RUNTIME_DIR") and str(rec.get("replay_storage", "ram")) == "ram":
+            seconds = longest_buffer(self.cfg) + 3 * SEGMENT_SECONDS
+            needed = seconds * (_bitrate_kbps(str(rec.get("quality", "20000"))) + 500) * 125
+            try:
+                memory.mkdir(parents=True, exist_ok=True, mode=0o700)
+                if shutil.disk_usage(memory).free > 2 * needed:
+                    return memory / _BUFFER_NAME
+            except OSError:
+                pass
+        return self.staging_dir / _BUFFER_NAME
 
     def start(self) -> int:
         if self.is_running() and self.proc:
@@ -462,6 +487,8 @@ class FFmpegReplayBuffer:
         if sysinfo.IS_MACOS and methods != ["custom"]:
             macos.require_screen_access()
             self._capture_cfg = self._with_allowed_microphone()
+        self._clear_segments()
+        self.buffer_dir = self._ring_folder()
         self.buffer_dir.mkdir(parents=True, exist_ok=True)
         self._clear_segments()
         errors: list[str] = []
@@ -473,6 +500,8 @@ class FFmpegReplayBuffer:
         for method, sounds in attempts:
             if method == "screencapturekit":
                 self.sounds = [str(track) for track in self._capture_cfg.get("recorder", {}).get("audio_tracks", [])]
+            elif method in linux_capture.METHODS:
+                self.sounds = linux_capture.sounds(self._capture_cfg)
             else:
                 self.sounds = [track for track, _source in sounds]
             capture = self._launch(method, sounds)
@@ -490,7 +519,7 @@ class FFmpegReplayBuffer:
             capture.stop()
             if method == "screencapturekit" and code == macos.HELPER_NO_PERMISSION:
                 raise macos.PermissionNeeded(macos.permission_help("screen"))
-            if method == "qt_wayland" and code == _NO_SCREEN:
+            if method in _ASKS and code == _NO_SCREEN:
                 raise SharingRefused(_SHARE_A_SCREEN)
             silent_because = method if sounds else ""
             errors.append(f"{method}: exited with code {code}")
@@ -537,7 +566,7 @@ class FFmpegReplayBuffer:
     def stop_reason(self) -> str:
         """What to tell the user after the capture ended on its own."""
         code = self.proc.poll() if self.proc else None
-        if self.method == "qt_wayland" and code == _NO_SCREEN:
+        if self.method in _ASKS and code == _NO_SCREEN:
             return _SHARE_A_SCREEN
         if self.method == "screencapturekit":
             if code == macos.HELPER_NO_PERMISSION:
@@ -551,7 +580,7 @@ class FFmpegReplayBuffer:
 
     def stop(self) -> None:
         if self.proc is not None:
-            ended_by_hand = {"screencapturekit": macos.HELPER_STOPPED_BY_USER, "qt_wayland": _NO_SCREEN}
+            ended_by_hand = {"screencapturekit": macos.HELPER_STOPPED_BY_USER, **dict.fromkeys(_ASKS, _NO_SCREEN)}
             self.stopped_by_user = self.method in ended_by_hand and self.proc.poll() == ended_by_hand[self.method]
             self.proc.stop()
         self.proc = None
@@ -561,6 +590,8 @@ class FFmpegReplayBuffer:
             self._ring_keeper = None
         with self._ring_lock:
             self._end_recording()
+        if self.buffer_dir.parent == runtime_dir():
+            self._clear_segments()  # gives the memory back
 
     # ------------------------------------------------------------------ the ring
 

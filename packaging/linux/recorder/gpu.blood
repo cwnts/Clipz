@@ -1,0 +1,213 @@
+// Turns a screen picture into the encoder's picture on the graphics card: one draw call, no copy through memory.
+namespace recorder
+
+@derive(Copy)
+pub struct Gpu {
+    display: u64
+    scratch: u64
+    create_image: u64
+    destroy_image: u64
+    image_to_texture: u64
+    /// The encoder's picture: one byte per texel, brightness above, colour below (NV12).
+    out: u64
+    framebuffer: u64
+    width: u64
+    height: u64
+    size_at: i32
+    place_at: i32
+}
+
+const VERTEX: str = "#version 330
+void main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }
+"
+
+// BT.709 in the narrow range, which is what every player assumes for video of this size.
+// Colour sits at the left of its two pixels, so it is the average of two taps around that place.
+const FRAGMENT: str = "#version 330
+uniform sampler2D screen;
+uniform vec4 size;
+uniform vec4 place;
+out vec4 value;
+vec3 at(vec2 p) {
+    vec2 q = (p - place.xy) / place.zw;
+    return any(lessThan(q, vec2(0.0))) || any(greaterThan(q, vec2(1.0))) ? vec3(0.0) : texture(screen, q).rgb;
+}
+void main() {
+    vec2 p = gl_FragCoord.xy;
+    float v;
+    if (p.y < size.y) {
+        v = 16.0 + dot(at(p), vec3(46.559, 156.629, 15.812));
+    } else {
+        float x = floor(p.x * 0.5) * 2.0;
+        float y = floor(p.y - size.y) * 2.0 + 1.0;
+        vec3 c = 0.5 * (at(vec2(x, y)) + at(vec2(x + 1.0, y)));
+        v = 128.0 + (mod(floor(p.x), 2.0) < 0.5 ? dot(c, vec3(-25.664, -86.336, 112.0)) : dot(c, vec3(112.0, -101.730, -10.270)));
+    }
+    value = vec4(v / 255.0);
+}
+"
+
+/// A current OpenGL context on the graphics card that draws the desktop.
+pub fn open_display(scratch: u64) -> u64 needs { std.Unsafe, C } fails { Trouble } {
+    // Wayland first: its default display leads to the compositor's card when there are several.
+    for platform in [0x31d8u32, 0x31ddu32] {
+        let display = C.egl_display(platform, 0, 0)
+        if display != 0 && C.egl_initialize(display, scratch, scratch + 4) != 0 { return display }
+    }
+    fail .Fatal { why: "EGL is not available" }
+}
+
+pub fn open_gpu(display: u64, width: u64, height: u64) -> Gpu needs { std.Unsafe, C } fails { Trouble } {
+    let scratch = C.calloc(1, 4096)
+    C.egl_bind(0x30a2)
+    let wanted = ints([0x3033, 0, 0x3040, 8, 0x3038])
+    C.egl_choose(display, wanted, scratch, 1, scratch + 8)
+    let config = if get32(scratch + 8) > 0 { get64(scratch) } else { 0 }
+    let context = C.egl_context(display, config, 0, ints([0x3098, 3, 0x30fb, 3, 0x3038]))
+    if context == 0 || C.egl_current(display, 0, 0, context) == 0 { fail .Fatal { why: "OpenGL 3.3 is not available" } }
+
+    let program = C.gl_program()
+    for stage in [(0x8b31u32, VERTEX), (0x8b30u32, FRAGMENT)] {
+        let shader = C.gl_shader(stage.0)
+        put64(scratch, in_c(std.bytes.of_str(stage.1)))
+        C.gl_source(shader, 1, scratch, 0)
+        C.gl_compile(shader)
+        C.gl_attach_shader(program, shader)
+    }
+    C.gl_link(program)
+    C.gl_program_value(program, 0x8b82, scratch)
+    if get32(scratch) == 0 { fail .Fatal { why: "the colour conversion does not compile" } }
+    C.gl_use(program)
+    C.gl_arrays(1, scratch)
+    C.gl_bind_array(get32(scratch))
+
+    let out = new_texture(scratch)
+    C.gl_image(0x0de1, 0, 0x8229, width.to_i32(), (height * 3 / 2).to_i32(), 0, 0x1903, 0x1401, 0)
+    C.gl_framebuffers(1, scratch)
+    let framebuffer = get32(scratch)
+    C.gl_bind_framebuffer(0x8d40, framebuffer)
+    C.gl_attach(0x8d40, 0x8ce0, 0x0de1, out.to_u32(), 0)
+    if C.gl_framebuffer_status(0x8d40) != 0x8cd5 { fail .Fatal { why: "the graphics card cannot draw the video picture" } }
+    C.gl_viewport(0, 0, width.to_i32(), (height * 3 / 2).to_i32())
+    C.gl_pixel_store(0x0d05, 1)
+    Gpu {
+        display, scratch, out, width, height
+        create_image: C.egl_proc(c"eglCreateImageKHR")
+        destroy_image: C.egl_proc(c"eglDestroyImageKHR")
+        image_to_texture: C.egl_proc(c"glEGLImageTargetTexture2DOES")
+        framebuffer: framebuffer.to_u64()
+        size_at: C.gl_location(program, c"size")
+        place_at: C.gl_location(program, c"place")
+    }
+}
+
+/// A texture that is bound, scales smoothly and does not repeat.
+pub fn new_texture(scratch: u64) -> u64 needs { std.Unsafe, C } {
+    C.gl_textures(1, scratch)
+    let texture = get32(scratch)
+    C.gl_bind_texture(0x0de1, texture)
+    for pair in [(0x2801u32, 0x2601i32), (0x2800u32, 0x2601i32), (0x2802u32, 0x812fi32), (0x2803u32, 0x812fi32)] {
+        C.gl_parameter(0x0de1, pair.0, pair.1)
+    }
+    texture.to_u64()
+}
+
+pub fn drop_texture(gpu: Gpu, texture: u64) needs { std.Unsafe, C } {
+    put32(gpu.scratch, texture)
+    C.gl_delete_textures(1, gpu.scratch)
+}
+
+/// One plane of a picture that another program left in graphics memory.
+@derive(Copy)
+pub struct Plane { fd: u64, offset: u64, stride: u64 }
+
+/// A texture that shows such a picture without copying it, or 0 if the card refuses.
+pub fn import_picture(gpu: Gpu, fourcc: u64, width: u64, height: u64, modifier: u64, planes: [Plane]) -> u64
+    needs { std.Unsafe, C, At }
+{
+    let list = C.calloc(64, 4)
+    defer { C.free(list) }
+    let n = 0u64
+    for pair in [(0x3057u64, width), (0x3056u64, height), (0x3271u64, fourcc)] {
+        put32(list + n * 4, pair.0)
+        put32(list + n * 4 + 4, pair.1)
+        n += 2
+    }
+    for i in 0..std.num.min(planes.len(), 4) {
+        let base = if i == 3 { 0x3440u64 } else { 0x3272 + i * 3 }
+        let plane = planes[i]
+        for pair in [(base, plane.fd), (base + 1, plane.offset), (base + 2, plane.stride)] {
+            put32(list + n * 4, pair.0)
+            put32(list + n * 4 + 4, pair.1)
+            n += 2
+        }
+        if modifier != NO_MODIFIER {
+            put32(list + n * 4, 0x3443 + i * 2)
+            put32(list + n * 4 + 4, modifier & 0xffff_ffff)
+            put32(list + n * 4 + 8, 0x3444 + i * 2)
+            put32(list + n * 4 + 12, modifier >> 32)
+            n += 4
+        }
+    }
+    put32(list + n * 4, 0x3038)
+    let image = At.image(gpu.create_image, gpu.display, 0, 0x3270, 0, list)
+    if image == 0 { return 0 }
+    let texture = new_texture(gpu.scratch)
+    C.gl_error()
+    At.into_texture(gpu.image_to_texture, 0x0de1, image)
+    At.call2(gpu.destroy_image, gpu.display, image) // the texture keeps the memory
+    if C.gl_error() != 0 {
+        drop_texture(gpu, texture)
+        return 0
+    }
+    texture
+}
+
+pub const NO_MODIFIER: u64 = 0x00ff_ffff_ffff_ffff
+
+/// The layouts in graphics memory that the card can read for a pixel format.
+pub fn modifiers(display: u64, fourcc: u64) -> Vec<u64> needs { std.Unsafe, C, At } {
+    let found = Vec<u64>.new()
+    let query = C.egl_proc(c"eglQueryDmaBufModifiersEXT")
+    if query == 0 { return found }
+    let list = C.calloc(256, 8)
+    let external = C.calloc(256, 4)
+    defer { C.free(list) }
+    defer { C.free(external) }
+    let count = C.calloc(1, 4)
+    defer { C.free(count) }
+    if At.modifiers(query, display, fourcc.to_i32(), 256, list, external, count) == 0 { return found }
+    for i in 0..std.num.min(get32(count).to_u64(), 256) {
+        if get32(external + i * 4) == 0 { found.push(get64(list + i * 8)) }
+    }
+    found
+}
+
+/// Where a picture lands in the video: as large as possible, with its own shape, in the middle.
+pub fn fit(width: u64, height: u64, into_width: u64, into_height: u64) -> (u64, u64, u64, u64) {
+    let w = into_width
+    let h = into_width * height / width
+    if h > into_height {
+        h = into_height
+        w = into_height * width / height
+    }
+    // A pixel or two of difference comes from rounding to even sizes, and a thin black line looks worse.
+    if into_width - w <= 2 { w = into_width }
+    if into_height - h <= 2 { h = into_height }
+    ((into_width - w) / 2, (into_height - h) / 2, w, h)
+}
+
+/// Draws the picture into the encoder's picture.
+pub fn convert(gpu: Gpu, texture: u64, width: u64, height: u64) needs { C } {
+    let (x, y, w, h) = fit(width, height, gpu.width, gpu.height)
+    C.gl_bind_framebuffer(0x8d40, gpu.framebuffer.to_u32())
+    C.gl_bind_texture(0x0de1, texture.to_u32())
+    C.gl_set4(gpu.size_at, gpu.width.to_f32(), gpu.height.to_f32(), 0.0, 0.0)
+    C.gl_set4(gpu.place_at, x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32())
+    C.gl_draw(4, 0, 3)
+}
+
+/// The encoder's picture as bytes, for encoders that cannot read graphics memory.
+pub fn read_back(gpu: Gpu, to: u64) needs { C } {
+    C.gl_read(0, 0, gpu.width.to_i32(), (gpu.height * 3 / 2).to_i32(), 0x1903, 0x1401, to)
+}

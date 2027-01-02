@@ -1,4 +1,4 @@
-"""Replay buffer controller: gpu-screen-recorder on Linux, an ffmpeg segment buffer everywhere else."""
+"""Replay buffer controller: the ffmpeg segment buffer (see ffbuffer.py), or gpu-screen-recorder on some Linux systems."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
-from . import macos, sysinfo
+from . import linux_capture, macos, sysinfo
 from .config import cache_dir, expand_path, recorded_fps, runtime_dir
 from .db import ClipDatabase
 from .detector import detect_active_context
@@ -325,6 +325,8 @@ def take_screenshot(cfg: dict[str, Any]) -> Path:
     target = str(recorder.get("capture_target", "screen"))
     if sysinfo.IS_MACOS:
         macos.screenshot(tmp_shot, display=macos.display_number(target), cursor=bool(recorder.get("capture_cursor", True)))
+    elif sysinfo.IS_LINUX and not uses_gsr(cfg) and linux_capture.screenshot(cfg, tmp_shot):
+        pass
     elif sysinfo.IS_LINUX and shutil.which("gpu-screen-recorder"):
         res = subprocess.run(
             ["gpu-screen-recorder", "-w", target, "-o", str(tmp_shot)],
@@ -605,20 +607,29 @@ def recorder_unavailable_reason(cfg: dict[str, Any] | None = None) -> str | None
     if sysinfo.IS_LINUX and os.environ.get("WAYLAND_DISPLAY") and not own_input:
         from . import qt_capture
 
-        if qt_capture.can_capture_wayland() and shutil.which("ffmpeg"):
+        if not shutil.which("ffmpeg"):
+            return f"ffmpeg was not found. {sysinfo.ffmpeg_install_hint()}"
+        if qt_capture.can_capture_wayland() or linux_capture.methods(cfg or {}):
             return None
-        return "On Wayland, Clipz needs gpu-screen-recorder or bundled ffmpeg to record the screen."
+        return "Clipz cannot record this desktop. Reinstall Clipz, or install gpu-screen-recorder."
     if shutil.which("ffmpeg"):
         return None
     if sysinfo.IS_LINUX:
-        return "No recorder was found. Install gpu-screen-recorder, for example: sudo pacman -S gpu-screen-recorder"
+        return f"ffmpeg was not found. {sysinfo.ffmpeg_install_hint()}"
     return f"ffmpeg was not found. {sysinfo.ffmpeg_install_hint()}"
 
 
-def create_replay_backend(cfg: dict[str, Any]) -> Any:
-    """gpu-screen-recorder on Linux when present, otherwise the ffmpeg segment buffer."""
+def uses_gsr(cfg: dict[str, Any]) -> bool:
+    """Whether gpu-screen-recorder records: if the user wants it, or if Clipz's own recorder can't use the encoder here."""
     backend = str(cfg.get("recorder", {}).get("backend", "auto"))
-    if sysinfo.IS_LINUX and shutil.which("gpu-screen-recorder") and backend in ("auto", "gsr"):
+    if not (sysinfo.IS_LINUX and shutil.which("gpu-screen-recorder") and backend in ("auto", "gsr")):
+        return False
+    return backend == "gsr" or not (linux_capture.methods(cfg) and linux_capture.encodes() and shutil.which("ffmpeg"))
+
+
+def create_replay_backend(cfg: dict[str, Any]) -> Any:
+    """The ffmpeg segment buffer, fed by Clipz's own recorder on Linux, or gpu-screen-recorder where that one is better."""
+    if uses_gsr(cfg):
         return ReplayDaemon(cfg)
     from .ffbuffer import FFmpegReplayBuffer
 

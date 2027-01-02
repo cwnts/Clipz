@@ -100,7 +100,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "audio_tracks": ["default_output", "default_input"],
         "audio_codec": "aac",  # aac | opus
         "audio_bitrate_kbps": 160,
-        "backend": "auto",  # auto | gsr | ffmpeg   (gpu-screen-recorder is Linux-only; ffmpeg works everywhere)
+        "backend": "auto",  # auto | gsr (gpu-screen-recorder, Linux only) | ffmpeg (Clipz's own recording)
         "capture_method": "auto",  # Windows: auto | ddagrab | gdigrab; macOS: auto | screencapturekit | avfoundation
         "ffmpeg_encoder": "auto",  # auto picks the graphics card's encoder when it works, else x264
         "ffmpeg_input": "",  # advanced: custom ffmpeg video input, e.g. "-re -f lavfi -i testsrc=size=640x360:rate=30"

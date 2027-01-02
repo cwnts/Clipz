@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Clipz screen recorder
+Comment=Lets KDE Plasma hand the screen to Clipz's recorder without asking each time
+Exec=@LIB_DIR@/clipz-capture
+Icon=clipz
+NoDisplay=true
+X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1

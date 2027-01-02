@@ -1,0 +1,172 @@
+// NVIDIA's video encoder, which reads the picture straight from the OpenGL texture.
+namespace recorder
+
+@derive(Copy)
+pub struct Nvenc {
+    functions: u64
+    encoder: u64
+    picture: u64
+    lock: u64
+    map: u64
+    output: u64
+}
+
+pub struct Settings {
+    width: u64
+    height: u64
+    fps: u64
+    hevc: bool
+    /// The most the video may use, in bits per second.
+    bits: u64
+    /// Constant quality below that limit, or 0 for a constant rate.
+    quality: u64
+    /// How hard the encoder works: 1, 3 or 5.
+    effort: u64
+}
+
+priv fn function(nvenc: Nvenc, at: u64) -> u64 needs { std.Unsafe } { get64(nvenc.functions + at) }
+
+/// Zeroed memory for one of NVIDIA's structures, which all start with their version.
+priv fn structure(size: u64, version: u64) -> u64 needs { std.Unsafe, C } {
+    let at = C.calloc(1, size)
+    put32(at, version)
+    at
+}
+
+/// Sets a bit field that C packs into 32 bits.
+priv fn set_bit(at: u64, bit: u64) needs { std.Unsafe } { put32(at, get32(at).to_u64() | bit) }
+
+priv fn must(status: u32, what: str) fails { Trouble } {
+    if status != 0 { fail .Fatal { why: "NVIDIA's encoder refused to $what ($status)" } }
+}
+
+/// An encoder for the picture in an OpenGL texture. The OpenGL context has to be current.
+pub fn open_nvenc(s: Settings, texture: u64) -> Nvenc needs { std.Unsafe, C, At } fails { Trouble } {
+    let lib = C.dlopen(c"libnvidia-encode.so.1", 2)
+    if lib == 0 { fail .Fatal { why: "no NVIDIA encoder" } }
+    let functions = structure(recorder.nv.FUNCTIONS_SIZE, recorder.nv.FUNCTIONS_VER)
+    must(At.call1(C.dlsym(lib, c"NvEncodeAPICreateInstance"), functions), "start")?
+
+    let session = structure(recorder.nv.SESSION_SIZE, recorder.nv.SESSION_VER)
+    put32(session + recorder.nv.SESSION_TYPE, recorder.nv.DEVICE_OPENGL)
+    put32(session + recorder.nv.SESSION_API, recorder.nv.API_VERSION)
+    let out = C.calloc(1, 8)
+    must(At.open(get64(functions + recorder.nv.FN_OPEN), session, out), "open")?
+    let encoder = get64(out)
+
+    let codec = if s.hevc { Guid { lo: recorder.nv.HEVC_LO, hi: recorder.nv.HEVC_HI } } else { Guid { lo: recorder.nv.H264_LO, hi: recorder.nv.H264_HI } }
+    let effort = if s.effort <= 1 { Guid { lo: recorder.nv.P1_LO, hi: recorder.nv.P1_HI } }
+        else if s.effort <= 3 { Guid { lo: recorder.nv.P3_LO, hi: recorder.nv.P3_HI } }
+        else { Guid { lo: recorder.nv.P5_LO, hi: recorder.nv.P5_HI } }
+    let preset = structure(recorder.nv.PRESET_SIZE, recorder.nv.PRESET_VER)
+    let config = preset + recorder.nv.PRESET_CONFIG
+    put32(config, recorder.nv.CONFIG_VER)
+    must(At.preset(get64(functions + recorder.nv.FN_PRESET), encoder, codec.lo, codec.hi, effort.lo, effort.hi, recorder.nv.TUNING_LATENCY.to_u32(), preset), "load its settings")?
+
+    put64(config + recorder.nv.CONFIG_PROFILE, if s.hevc { recorder.nv.MAIN_LO } else { recorder.nv.HIGH_LO })
+    put64(config + recorder.nv.CONFIG_PROFILE + 8, if s.hevc { recorder.nv.MAIN_HI } else { recorder.nv.HIGH_HI })
+    // Key pictures come by the clock, see `encode`: a still screen sends few pictures.
+    put32(config + recorder.nv.CONFIG_GOP, 0xffff_ffff)
+    put32(config + recorder.nv.CONFIG_INTERVAL, 1)
+    put32(config + (if s.hevc { recorder.nv.CONFIG_HEVC_IDR } else { recorder.nv.CONFIG_H264_IDR }), 0xffff_ffff)
+    put32(config + recorder.nv.CONFIG_RC_MODE, if s.quality > 0 { recorder.nv.RC_VBR } else { recorder.nv.RC_CBR })
+    put32(config + recorder.nv.CONFIG_AVERAGE, if s.quality > 0 { 0 } else { s.bits })
+    put32(config + recorder.nv.CONFIG_MAX, s.bits)
+    put32(config + recorder.nv.CONFIG_VBV, s.bits * 2)
+    put32(config + recorder.nv.CONFIG_VBV_START, s.bits)
+    put16(config + recorder.nv.CONFIG_QUALITY, s.quality) // the byte behind it is the fraction
+    if s.hevc { set_bit(config + recorder.nv.HEVC_REPEAT_AT, recorder.nv.HEVC_REPEAT_BIT) }
+    else { set_bit(config + recorder.nv.H264_REPEAT_AT, recorder.nv.H264_REPEAT_BIT) }
+    if s.effort > 1 { set_bit(config + recorder.nv.AQ_AT, recorder.nv.AQ_BIT) }
+    let colours = config + (if s.hevc { recorder.nv.CONFIG_HEVC_VUI } else { recorder.nv.CONFIG_H264_VUI })
+    put32(colours + recorder.nv.VUI_SIGNAL, 1)
+    put32(colours + recorder.nv.VUI_FORMAT, 5)
+    put32(colours + recorder.nv.VUI_COLOUR, 1)
+    for at in [recorder.nv.VUI_PRIMARIES, recorder.nv.VUI_TRANSFER, recorder.nv.VUI_MATRIX] { put32(colours + at, 1) }
+
+    let init = structure(recorder.nv.INIT_SIZE, recorder.nv.INIT_VER)
+    put64(init + recorder.nv.INIT_CODEC, codec.lo)
+    put64(init + recorder.nv.INIT_CODEC + 8, codec.hi)
+    put64(init + recorder.nv.INIT_PRESET, effort.lo)
+    put64(init + recorder.nv.INIT_PRESET + 8, effort.hi)
+    for pair in [
+        (recorder.nv.INIT_WIDTH, s.width), (recorder.nv.INIT_HEIGHT, s.height), (recorder.nv.INIT_DAR_WIDTH, s.width), (recorder.nv.INIT_DAR_HEIGHT, s.height),
+        (recorder.nv.INIT_FPS_NUM, s.fps), (recorder.nv.INIT_FPS_DEN, 1), (recorder.nv.INIT_DECIDE_TYPES, 1), (recorder.nv.INIT_TUNING, recorder.nv.TUNING_LATENCY),
+    ] { put32(init + pair.0, pair.1) }
+    put64(init + recorder.nv.INIT_CONFIG, config)
+    must(At.call2(get64(functions + recorder.nv.FN_INIT), encoder, init), "record this size")?
+
+    let resource = C.calloc(1, 8)
+    put32(resource, texture)
+    put32(resource + 4, 0x0de1)
+    let register = structure(recorder.nv.REGISTER_SIZE, recorder.nv.REGISTER_VER)
+    put32(register + recorder.nv.REGISTER_TYPE, recorder.nv.RESOURCE_GL)
+    put32(register + recorder.nv.REGISTER_WIDTH, s.width)
+    put32(register + recorder.nv.REGISTER_HEIGHT, s.height)
+    put32(register + recorder.nv.REGISTER_PITCH, s.width)
+    put64(register + recorder.nv.REGISTER_RESOURCE, resource)
+    put32(register + recorder.nv.REGISTER_FORMAT, recorder.nv.FORMAT_NV12)
+    must(At.call2(get64(functions + recorder.nv.FN_REGISTER), encoder, register), "read the picture")?
+    let map = structure(recorder.nv.MAP_SIZE, recorder.nv.MAP_VER)
+    put64(map + recorder.nv.MAP_RESOURCE, get64(register + recorder.nv.REGISTER_RESULT))
+
+    let output = structure(recorder.nv.OUTPUT_SIZE, recorder.nv.OUTPUT_VER)
+    must(At.call2(get64(functions + recorder.nv.FN_CREATE_OUTPUT), encoder, output), "make room for the video")?
+    let picture = structure(recorder.nv.PICTURE_SIZE, recorder.nv.PICTURE_VER)
+    put32(picture + recorder.nv.PICTURE_WIDTH, s.width)
+    put32(picture + recorder.nv.PICTURE_HEIGHT, s.height)
+    put32(picture + recorder.nv.PICTURE_PITCH, s.width)
+    put64(picture + recorder.nv.PICTURE_OUTPUT, get64(output + recorder.nv.OUTPUT_RESULT))
+    put32(picture + recorder.nv.PICTURE_FORMAT, recorder.nv.FORMAT_NV12)
+    put32(picture + recorder.nv.PICTURE_STRUCT, recorder.nv.STRUCT_FRAME)
+    let lock = structure(recorder.nv.LOCK_SIZE, recorder.nv.LOCK_VER)
+    put64(lock + recorder.nv.LOCK_OUTPUT, get64(output + recorder.nv.OUTPUT_RESULT))
+    Nvenc { functions, encoder, picture, lock, map, output: get64(output + recorder.nv.OUTPUT_RESULT) }
+}
+
+/// The parameter sets, which players need before the first picture.
+pub fn parameter_sets(nvenc: Nvenc) -> Vec<u8> needs { std.Unsafe, C, At } fails { Trouble } {
+    let room = C.calloc(1, 1024)
+    let length = C.calloc(1, 8)
+    defer { C.free(room) }
+    defer { C.free(length) }
+    let ask = structure(recorder.nv.SEQUENCE_SIZE, recorder.nv.SEQUENCE_VER)
+    defer { C.free(ask) }
+    put32(ask + recorder.nv.SEQUENCE_CAPACITY, 1024)
+    put64(ask + recorder.nv.SEQUENCE_DATA, room)
+    put64(ask + recorder.nv.SEQUENCE_LENGTH, length)
+    must(At.call2(function(nvenc, recorder.nv.FN_SEQUENCE), nvenc.encoder, ask), "describe the video")?
+    let out = Vec<u8>.new()
+    for i in 0..get32(length).to_u64() { out.push(get8(room + i)) }
+    out
+}
+
+/// Where the encoded picture is and how long. It stays valid until `release`.
+@derive(Copy)
+pub struct Packet { at: u64, length: u64, key: bool }
+
+/// Encodes what the texture shows now and waits for the result, a few milliseconds.
+/// shortcut: NVIDIA's driver keeps about 80 bytes for every `map`, at most 17 MB an hour. Mapping once would avoid it, but
+/// then the texture must not be drawn to. Start the program afresh if anybody ever records that long at a constant rate.
+pub fn encode(nvenc: Nvenc, ticks: u64, key: bool) -> Packet needs { std.Unsafe, At } fails { Trouble } {
+    must(At.call2(function(nvenc, recorder.nv.FN_MAP), nvenc.encoder, nvenc.map), "take the picture")?
+    put64(nvenc.picture + recorder.nv.PICTURE_INPUT, get64(nvenc.map + recorder.nv.MAP_RESULT))
+    put64(nvenc.picture + recorder.nv.PICTURE_TIME, ticks)
+    put32(nvenc.picture + recorder.nv.PICTURE_FLAGS, if key { recorder.nv.FLAG_IDR } else { 0 })
+    must(At.call2(function(nvenc, recorder.nv.FN_ENCODE), nvenc.encoder, nvenc.picture), "encode")?
+    must(At.call2(function(nvenc, recorder.nv.FN_LOCK), nvenc.encoder, nvenc.lock), "give the video")?
+    Packet {
+        at: get64(nvenc.lock + recorder.nv.LOCK_DATA)
+        length: get32(nvenc.lock + recorder.nv.LOCK_LENGTH).to_u64()
+        key: get32(nvenc.lock + recorder.nv.LOCK_KIND).to_u64() == recorder.nv.KIND_IDR
+    }
+}
+
+pub fn release(nvenc: Nvenc) needs { std.Unsafe, At } fails { Trouble } {
+    must(At.call2(function(nvenc, recorder.nv.FN_UNLOCK), nvenc.encoder, nvenc.output), "go on")?
+    must(At.call2(function(nvenc, recorder.nv.FN_UNMAP), nvenc.encoder, get64(nvenc.map + recorder.nv.MAP_RESULT)), "give the picture back")?
+}
+
+pub fn close_nvenc(nvenc: Nvenc) needs { std.Unsafe, At } {
+    let _ = At.call1(function(nvenc, recorder.nv.FN_DESTROY), nvenc.encoder)
+}

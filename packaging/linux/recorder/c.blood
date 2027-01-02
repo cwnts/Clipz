@@ -1,0 +1,134 @@
+// What the recorder calls in C: libc, EGL, OpenGL and PipeWire. Pointers are plain u64 here.
+namespace recorder
+
+pub extern service C {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc"
+    fn free(at: u64) = "free"
+    fn memcpy(to: u64, from: u64, n: u64) = "memcpy"
+    fn copy_in(to: u64, @ptr from: [u8], n: u64) = "memcpy"
+    fn read(fd: i32, at: u64, n: u64) -> i64 = "read"
+    fn write(fd: i32, at: u64, n: u64) -> i64 = "write"
+    fn poll(fds: u64, n: u64, timeout_ms: i32) -> i32 = "poll"
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 = "fcntl"
+    fn clock_gettime(clock: i32, at: u64) -> i32 = "clock_gettime"
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn connect(fd: i32, address: u64, n: u32) -> i32 = "connect"
+    fn close(fd: i32) -> i32 = "close"
+    fn leave(code: i32) = "_exit"
+    fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+
+    fn egl_display(platform: u32, native: u64, attributes: u64) -> u64 = "eglGetPlatformDisplay"
+    fn egl_initialize(display: u64, major: u64, minor: u64) -> u32 = "eglInitialize"
+    fn egl_bind(api: u32) -> u32 = "eglBindAPI"
+    fn egl_choose(display: u64, attributes: u64, configs: u64, size: i32, count: u64) -> u32 = "eglChooseConfig"
+    fn egl_context(display: u64, config: u64, share: u64, attributes: u64) -> u64 = "eglCreateContext"
+    fn egl_current(display: u64, draw: u64, read: u64, context: u64) -> u32 = "eglMakeCurrent"
+    fn egl_proc(name: std.ffi.CStr) -> u64 = "eglGetProcAddress"
+    fn egl_string(display: u64, name: i32) -> u64 = "eglQueryString"
+
+    fn gl_textures(n: i32, at: u64) = "glGenTextures"
+    fn gl_delete_textures(n: i32, at: u64) = "glDeleteTextures"
+    fn gl_bind_texture(target: u32, texture: u32) = "glBindTexture"
+    fn gl_parameter(target: u32, name: u32, value: i32) = "glTexParameteri"
+    fn gl_image(target: u32, level: i32, inner: i32, w: i32, h: i32, border: i32, format: u32, kind: u32, at: u64) = "glTexImage2D"
+    fn gl_sub_image(target: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, at: u64) = "glTexSubImage2D"
+    fn gl_pixel_store(name: u32, value: i32) = "glPixelStorei"
+    fn gl_read(x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, at: u64) = "glReadPixels"
+    fn gl_viewport(x: i32, y: i32, w: i32, h: i32) = "glViewport"
+    fn gl_draw(mode: u32, first: i32, count: i32) = "glDrawArrays"
+    fn gl_flush() = "glFlush"
+    fn gl_error() -> u32 = "glGetError"
+    fn gl_framebuffers(n: i32, at: u64) = "glGenFramebuffers"
+    fn gl_bind_framebuffer(target: u32, framebuffer: u32) = "glBindFramebuffer"
+    fn gl_attach(target: u32, attachment: u32, textarget: u32, texture: u32, level: i32) = "glFramebufferTexture2D"
+    fn gl_framebuffer_status(target: u32) -> u32 = "glCheckFramebufferStatus"
+    fn gl_arrays(n: i32, at: u64) = "glGenVertexArrays"
+    fn gl_bind_array(array: u32) = "glBindVertexArray"
+    fn gl_shader(kind: u32) -> u32 = "glCreateShader"
+    fn gl_source(shader: u32, n: i32, texts: u64, lengths: u64) = "glShaderSource"
+    fn gl_compile(shader: u32) = "glCompileShader"
+    fn gl_program() -> u32 = "glCreateProgram"
+    fn gl_attach_shader(program: u32, shader: u32) = "glAttachShader"
+    fn gl_link(program: u32) = "glLinkProgram"
+    fn gl_program_value(program: u32, name: u32, at: u64) = "glGetProgramiv"
+    fn gl_use(program: u32) = "glUseProgram"
+    fn gl_location(program: u32, name: std.ffi.CStr) -> i32 = "glGetUniformLocation"
+    fn gl_set4(location: i32, a: f32, b: f32, c: f32, d: f32) = "glUniform4f"
+    fn gl_fence(condition: u32, flags: u32) -> u64 = "glFenceSync"
+    fn gl_wait(fence: u64, flags: u32, timeout_ns: u64) -> u32 = "glClientWaitSync"
+    fn gl_delete_fence(fence: u64) = "glDeleteSync"
+
+    fn pw_init(argc: u64, argv: u64) = "pw_init"
+    fn pw_loop_new(name: std.ffi.CStr, properties: u64) -> u64 = "pw_thread_loop_new"
+    fn pw_loop_get(loop_: u64) -> u64 = "pw_thread_loop_get_loop"
+    fn pw_loop_start(loop_: u64) -> i32 = "pw_thread_loop_start"
+    fn pw_loop_stop(loop_: u64) = "pw_thread_loop_stop"
+    fn pw_lock(loop_: u64) = "pw_thread_loop_lock"
+    fn pw_unlock(loop_: u64) = "pw_thread_loop_unlock"
+    fn pw_signal(loop_: u64, wait: bool) = "pw_thread_loop_signal"
+    fn pw_deadline(loop_: u64, at: u64, timeout_ns: i64) -> i32 = "pw_thread_loop_get_time"
+    fn pw_wait(loop_: u64, deadline: u64) -> i32 = "pw_thread_loop_timed_wait_full"
+    fn pw_properties(text: u64) -> u64 = "pw_properties_new_string"
+    fn pw_stream(loop_: u64, name: std.ffi.CStr, properties: u64, events: u64, data: u64) -> u64 = "pw_stream_new_simple"
+    fn pw_connect(stream: u64, direction: u32, target: u32, flags: u32, params: u64, n: u32) -> i32 = "pw_stream_connect"
+    fn pw_update(stream: u64, params: u64, n: u32) -> i32 = "pw_stream_update_params"
+    fn pw_take(stream: u64) -> u64 = "pw_stream_dequeue_buffer"
+    fn pw_give(stream: u64, buffer: u64) = "pw_stream_queue_buffer"
+    fn pw_destroy(stream: u64) = "pw_stream_destroy"
+
+    @c_symbol("clipz_on_state")
+    fn on_state() -> std.ffi.CFn<fn(u64, i32, i32, u64) -> ()>
+    @c_symbol("clipz_on_param")
+    fn on_param() -> std.ffi.CFn<fn(u64, u32, u64) -> ()>
+    @c_symbol("clipz_on_process")
+    fn on_process() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("clipz_on_remove")
+    fn on_remove() -> std.ffi.CFn<fn(u64, u64) -> ()>
+}
+
+/// Functions that only have an address: extensions of EGL and OpenGL, and everything in NVIDIA's encoder.
+pub extern service At {
+    @indirect fn call1(f: u64, a: u64) -> u32
+    @indirect fn call2(f: u64, a: u64, b: u64) -> u32
+    @indirect fn open(f: u64, params: u64, out: u64) -> u32
+    // Both GUIDs travel as the two registers that C uses for a structure of 16 bytes.
+    @indirect fn preset(f: u64, encoder: u64, codec: u64, codec_hi: u64, preset: u64, preset_hi: u64, tuning: u32, out: u64) -> u32
+    @indirect fn modifiers(f: u64, display: u64, format: i32, room: i32, out: u64, external: u64, count: u64) -> u32
+    @indirect fn image(f: u64, display: u64, context: u64, target: u32, buffer: u64, attributes: u64) -> u64
+    @indirect fn into_texture(f: u64, target: u32, image: u64)
+}
+
+@derive(Copy)
+pub struct Guid { lo: u64, hi: u64 }
+
+/// What ends the recording. `Unshared` means that the user took the screen back that they had shared.
+pub enum Trouble { Fatal { why: str }, Unshared }
+
+pub fn get8(at: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(at).read() }
+pub fn get16(at: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(at).read() }
+pub fn get32(at: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(at).read() }
+pub fn get64(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+pub fn put16(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(at).write(v.to_u16()) }
+pub fn put32(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(at).write(v.to_u32()) }
+pub fn put64(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(v) }
+
+/// The bytes in a fresh piece of C memory, with a zero behind them.
+pub fn in_c(bytes: [u8]) -> u64 needs { C } {
+    let at = C.calloc(1, bytes.len() + 1)
+    if bytes.len() > 0 { C.copy_in(at, bytes, bytes.len()) }
+    at
+}
+
+/// A C array of 32-bit values, as EGL wants its attributes.
+pub fn ints(values: [u64]) -> u64 needs { std.Unsafe, C } {
+    let at = C.calloc(values.len() + 1, 4)
+    for i in 0..values.len() { put32(at + i * 4, values[i]) }
+    at
+}
+
+/// Nanoseconds of CLOCK_MONOTONIC, the clock that PipeWire uses too.
+pub fn now(scratch: u64) -> u64 needs { std.Unsafe, C } {
+    C.clock_gettime(1, scratch)
+    get64(scratch) * 1_000_000_000 + get64(scratch + 8)
+}

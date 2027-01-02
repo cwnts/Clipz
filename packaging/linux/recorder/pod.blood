@@ -1,0 +1,79 @@
+// PipeWire's way to write down formats and options ("pods").
+namespace recorder
+
+/// Ends a pod that began at `from`: fills in its size and pads it to eight bytes.
+priv fn finish(mut out: std.bytes.Bytes, kind: u64, body: [u8]) {
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(kind.to_u32())
+    out.push_bytes(body)
+    while out.len() % 8 != 0 { out.push_byte(0) }
+}
+
+priv fn put_value(mut out: std.bytes.Bytes, kind: u64, v: u64) {
+    if kind == recorder.spa.ID || kind == recorder.spa.INT { out.push_u32_le(v.to_u32()) } else { out.push_u64_le(v) }
+}
+
+/// One property of an object with one value.
+pub fn property(mut out: std.bytes.Bytes, key: u64, kind: u64, v: u64) {
+    out.push_u32_le(key.to_u32())
+    out.push_u32_le(0)
+    let body = std.bytes.Bytes.new()
+    put_value(mut body, kind, v)
+    finish(mut out, kind, body.view_of())
+}
+
+/// One property with a choice. The first value is the favourite, and a list names it again.
+pub fn choice(mut out: std.bytes.Bytes, key: u64, flags: u64, how: u64, kind: u64, values: [u64]) {
+    out.push_u32_le(key.to_u32())
+    out.push_u32_le(flags.to_u32())
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(how.to_u32())
+    body.push_u32_le(0)
+    body.push_u32_le(if kind == recorder.spa.ID || kind == recorder.spa.INT { 4 } else { 8 })
+    body.push_u32_le(kind.to_u32())
+    for i in 0..values.len() { put_value(mut body, kind, values[i]) }
+    finish(mut out, recorder.spa.CHOICE, body.view_of())
+}
+
+/// The left and right channel, in this order.
+pub fn stereo(mut out: std.bytes.Bytes) {
+    out.push_u32_le(recorder.spa.AUDIO_POSITION.to_u32())
+    out.push_u32_le(0)
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(4)
+    body.push_u32_le(recorder.spa.ID.to_u32())
+    body.push_u32_le(recorder.spa.LEFT.to_u32())
+    body.push_u32_le(recorder.spa.RIGHT.to_u32())
+    finish(mut out, recorder.spa.ARRAY, body.view_of())
+}
+
+pub fn object(kind: u64, id: u64, properties: [u8]) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(kind.to_u32())
+    body.push_u32_le(id.to_u32())
+    body.push_bytes(properties)
+    let out = std.bytes.Bytes.new()
+    finish(mut out, recorder.spa.OBJECT, body.view_of())
+    out.into_vec()
+}
+
+/// Width and height, or a fraction, as one value.
+pub fn pair(a: u64, b: u64) -> u64 { a | (b << 32) }
+
+/// What a property of the object at `pod` says. Of a choice, its favourite.
+pub fn value_of(pod: u64, key: u64) -> Option<u64> needs { std.Unsafe } {
+    let end = pod + 8 + get32(pod).to_u64()
+    let at = pod + 16
+    while at + 16 <= end {
+        let size = get32(at + 8).to_u64()
+        if get32(at).to_u64() == key {
+            let chosen = get32(at + 12).to_u64() == recorder.spa.CHOICE
+            let width = get32(if chosen { at + 24 } else { at + 8 }).to_u64()
+            let from = if chosen { at + 32 } else { at + 16 }
+            if from + width > end { return .None }
+            return if width == 4 { .Some(get32(from).to_u64()) } else if width == 8 { .Some(get64(from)) } else { .None }
+        }
+        at = at + 16 + (size + 7) / 8 * 8
+    }
+    .None
+}

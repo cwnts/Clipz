@@ -12,6 +12,7 @@ venv/
 /build/
 /dist/
 /packaging/icons/
+/packaging/linux/recorder/build/
 /pkg/
 /src/
 *.pkg.tar.zst

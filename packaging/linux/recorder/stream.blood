@@ -1,0 +1,219 @@
+// PipeWire streams. PipeWire calls back on a thread of its own, and those callbacks only take notes in the memory of
+// their stream. Whoever holds the lock of the loop may read them.
+namespace recorder
+
+// The notes of a stream.
+const LOOP: u64 = 0
+const STREAM: u64 = 8
+pub const STATE: u64 = 16
+/// Counts the formats that arrived. The newest one is at POD.
+pub const FORMATS: u64 = 20
+/// Counts the buffers that PipeWire took away, after which no imported picture is valid.
+pub const REMOVED: u64 = 24
+/// Whether the stream carries sound, which goes into the ring right away.
+const IS_SOUND: u64 = 28
+const RING: u64 = 32
+/// How many bytes of sound arrived since the beginning, and when the last of them did.
+pub const WRITTEN: u64 = 40
+pub const WRITTEN_AT: u64 = 48
+const CLOCK: u64 = 64
+const EVENTS: u64 = 96
+pub const POD: u64 = 512
+const POD_ROOM: u64 = 3584
+const NOTES: u64 = 4096
+
+/// Four seconds of sound: 48000 pairs of 16-bit samples each.
+pub const RING_SIZE: u64 = 768_000
+
+pub const FAILED: u32 = 0xffff_ffff
+pub const UNCONNECTED: u32 = 0
+
+@c_fn("clipz_on_state")
+pub fn state_changed(notes: u64, _old: i32, new: i32, _why: u64) {
+    provide { std.Unsafe, C } {
+        put32(notes + STATE, new.to_u32().to_u64())
+        C.pw_signal(get64(notes + LOOP), false)
+    }
+}
+
+@c_fn("clipz_on_param")
+pub fn param_changed(notes: u64, id: u32, pod: u64) {
+    if id.to_u64() != recorder.spa.PARAM_FORMAT || pod == 0 { return }
+    provide { std.Unsafe, C } {
+        let size = get32(pod).to_u64() + 8
+        if size > POD_ROOM { return }
+        C.memcpy(notes + POD, pod, size)
+        put32(notes + FORMATS, get32(notes + FORMATS).to_u64() + 1)
+        C.pw_signal(get64(notes + LOOP), false)
+    }
+}
+
+@c_fn("clipz_on_remove")
+pub fn buffer_removed(notes: u64, _buffer: u64) {
+    provide { std.Unsafe } { put32(notes + REMOVED, (get32(notes + REMOVED).to_u64() + 1) & 0xffff_ffff) }
+}
+
+@c_fn("clipz_on_process")
+pub fn data_arrived(notes: u64) {
+    provide { std.Unsafe, C } {
+        if get32(notes + IS_SOUND) == 0 {
+            C.pw_signal(get64(notes + LOOP), false)
+            return
+        }
+        let stream = get64(notes + STREAM)
+        loop {
+            let buffer = C.pw_take(stream)
+            if buffer == 0 { break }
+            let data = get64(get64(buffer) + recorder.spa.BUFFER_DATA)
+            let from = get64(data + recorder.spa.DATA_ADDRESS)
+            let chunk = get64(data + recorder.spa.DATA_CHUNK)
+            let room = get32(data + recorder.spa.DATA_MAX).to_u64()
+            let offset = get32(chunk + recorder.spa.CHUNK_OFFSET).to_u64()
+            let length = get32(chunk + recorder.spa.CHUNK_LENGTH).to_u64() / 4 * 4
+            if from != 0 && offset + length <= room && length <= RING_SIZE {
+                let written = get64(notes + WRITTEN)
+                let at = written % RING_SIZE
+                let first = std.num.min(length, RING_SIZE - at)
+                C.memcpy(get64(notes + RING) + at, from + offset, first)
+                C.memcpy(get64(notes + RING), from + offset + first, length - first)
+                put64(notes + WRITTEN, written + length)
+                put64(notes + WRITTEN_AT, now(notes + CLOCK))
+            }
+            C.pw_give(stream, buffer)
+        }
+    }
+}
+
+/// Connects a stream and returns its notes. `offers` are the formats it can take. The caller holds the lock.
+fn open_stream(loop_: u64, name: std.ffi.CStr, properties: str, sound: bool, node: u64, offers: [Vec<u8>]) -> u64
+    needs { std.Unsafe, C } fails { Trouble }
+{
+    let notes = C.calloc(1, NOTES)
+    put64(notes + LOOP, loop_)
+    put32(notes + IS_SOUND, if sound { 1 } else { 0 })
+    if sound { put64(notes + RING, C.calloc(1, RING_SIZE)) }
+    let events = notes + EVENTS
+    put32(events, 0)
+    put64(events + recorder.spa.ON_STATE, std.ffi.CFn.raw(C.on_state()))
+    put64(events + recorder.spa.ON_PARAM, std.ffi.CFn.raw(C.on_param()))
+    put64(events + recorder.spa.ON_REMOVE, std.ffi.CFn.raw(C.on_remove()))
+    put64(events + recorder.spa.ON_PROCESS, std.ffi.CFn.raw(C.on_process()))
+    let stream = C.pw_stream(C.pw_loop_get(loop_), name, C.pw_properties(in_c(std.bytes.of_str(properties))), events, notes)
+    if stream == 0 { fail .Fatal { why: "PipeWire is not running" } }
+    put64(notes + STREAM, stream)
+    let list = C.calloc(offers.len(), 8)
+    for i in 0..offers.len() { put64(list + i * 8, in_c(offers[i])) }
+    // Sound moves on to another device by itself. A screen that is gone must end the recording instead.
+    let flags = recorder.spa.FLAG_CONNECT | recorder.spa.FLAG_MAP | (if sound { 0 } else { recorder.spa.FLAG_STAY })
+    if C.pw_connect(stream, 0, node.to_u32(), flags.to_u32(), list, offers.len().to_u32()) < 0 {
+        fail .Fatal { why: "PipeWire refused the connection" }
+    }
+    notes
+}
+
+priv fn video_offer(formats: [u64], modifiers: [u64], fps: u64) -> Vec<u8> {
+    let p = std.bytes.Bytes.new()
+    property(mut p, recorder.spa.MEDIA_TYPE, recorder.spa.ID, recorder.spa.VIDEO)
+    property(mut p, recorder.spa.MEDIA_SUBTYPE, recorder.spa.ID, recorder.spa.RAW)
+    choice(mut p, recorder.spa.VIDEO_FORMAT, 0, recorder.spa.CHOICE_ENUM, recorder.spa.ID, formats)
+    if modifiers.len() > 0 {
+        let flags = recorder.spa.MANDATORY | recorder.spa.DONT_FIXATE
+        choice(mut p, recorder.spa.VIDEO_MODIFIER, flags, recorder.spa.CHOICE_ENUM, recorder.spa.LONG, modifiers)
+    }
+    choice(mut p, recorder.spa.VIDEO_SIZE, 0, recorder.spa.CHOICE_RANGE, recorder.spa.RECTANGLE,
+        [pair(1920, 1080), pair(1, 1), pair(16384, 16384)])
+    choice(mut p, recorder.spa.VIDEO_RATE, 0, recorder.spa.CHOICE_RANGE, recorder.spa.FRACTION,
+        [pair(0, 1), pair(0, 1), pair(1000, 1)])
+    // The compositor leaves out the pictures above this rate, which saves it the work.
+    choice(mut p, recorder.spa.VIDEO_MAX_RATE, 0, recorder.spa.CHOICE_RANGE, recorder.spa.FRACTION,
+        [pair(fps, 1), pair(1, 1), pair(fps, 1)])
+    object(recorder.spa.FORMAT_OBJECT, recorder.spa.PARAM_ENUM_FORMAT, p.view_of())
+}
+
+/// PipeWire's name of a pixel format and the one that graphics drivers use.
+const PIXELS: [(u64, u64); 4] = [
+    (recorder.spa.BGRX, 0x34325258), (recorder.spa.BGRA, 0x34325241),
+    (recorder.spa.RGBX, 0x34324258), (recorder.spa.RGBA, 0x34324241),
+]
+
+pub fn fourcc_of(format: u64) -> u64 {
+    for entry in PIXELS { if entry.0 == format { return entry.1 } }
+    0
+}
+
+/// The pictures of a PipeWire node: in graphics memory if both sides can, else in shared memory.
+pub fn open_video(loop_: u64, display: u64, node: u64, fps: u64) -> u64 needs { std.Unsafe, C, At } fails { Trouble } {
+    let offers = Vec<Vec<u8>>.new()
+    for entry in PIXELS {
+        let known = modifiers(display, entry.1)
+        if known.len() > 0 {
+            let values = Vec<u64>.new()
+            values.push(known[0])
+            for i in 0..known.len() { values.push(known[i]) }
+            offers.push(video_offer([entry.0, entry.0], values, fps))
+        }
+    }
+    offers.push(video_offer([recorder.spa.BGRX, recorder.spa.BGRX, recorder.spa.BGRA, recorder.spa.RGBX, recorder.spa.RGBA], [], fps))
+    open_stream(loop_, c"Clipz", "media.type=Video media.category=Capture media.role=Screen", false, node, offers)?
+}
+
+/// Answers a format with the kinds of buffers that fit. The caller holds the lock.
+pub fn accept_format(notes: u64) needs { std.Unsafe, C } {
+    let in_graphics_memory = value_of(notes + POD, recorder.spa.VIDEO_MODIFIER) is .Some(_)
+    let kinds = if in_graphics_memory { 1u64 << recorder.spa.DATA_DMABUF }
+        else { (1u64 << recorder.spa.DATA_MEMFD) | (1u64 << recorder.spa.DATA_POINTER) }
+    let p = std.bytes.Bytes.new()
+    choice(mut p, recorder.spa.BUFFERS_TYPE, 0, recorder.spa.CHOICE_FLAGS, recorder.spa.INT, [kinds])
+    let q = std.bytes.Bytes.new()
+    property(mut q, recorder.spa.META_TYPE, recorder.spa.ID, recorder.spa.META_HEADER)
+    property(mut q, recorder.spa.META_BYTES, recorder.spa.INT, recorder.spa.HEADER_SIZE)
+    let a = in_c(object(recorder.spa.BUFFERS_OBJECT, recorder.spa.PARAM_BUFFERS, p.view_of()))
+    let b = in_c(object(recorder.spa.META_OBJECT, recorder.spa.PARAM_META, q.view_of()))
+    let list = C.calloc(2, 8)
+    put64(list, a)
+    put64(list + 8, b)
+    C.pw_update(get64(notes + STREAM), list, 2)
+    for at in [a, b, list] { C.free(at) }
+}
+
+/// The sound of a source such as `default_output`, `default_input` or the name of a PipeWire node.
+pub fn open_sound(loop_: u64, source: str) -> u64 needs { std.Unsafe, C } fails { Trouble } {
+    let p = std.bytes.Bytes.new()
+    property(mut p, recorder.spa.MEDIA_TYPE, recorder.spa.ID, recorder.spa.AUDIO)
+    property(mut p, recorder.spa.MEDIA_SUBTYPE, recorder.spa.ID, recorder.spa.RAW)
+    property(mut p, recorder.spa.AUDIO_FORMAT, recorder.spa.ID, recorder.spa.S16_LE)
+    property(mut p, recorder.spa.AUDIO_RATE, recorder.spa.INT, 48000)
+    property(mut p, recorder.spa.AUDIO_CHANNELS, recorder.spa.INT, 2)
+    stereo(mut p)
+    let offer = object(recorder.spa.FORMAT_OBJECT, recorder.spa.PARAM_ENUM_FORMAT, p.view_of())
+    // The stream follows when the user picks other speakers or another microphone.
+    let common = "media.type=Audio media.category=Capture media.role=Screen node.latency=1024/48000"
+    let output = source == "default_output" || std.text.ends_with(source, ".monitor")
+    let text = if output { "$common stream.capture.sink=true" } else { common }
+    let node = std.text.strip_suffix(source, ".monitor") ?? source
+    let whole = if std.text.starts_with(source, "default_") { text } else { "$text target.object=\"$node\" node.dont-fallback=true" }
+    open_stream(loop_, c"Clipz sound", whole, true, recorder.spa.ANY, [offer])?
+}
+
+/// The stream's newest buffer. Older ones go straight back. 0 if there is none.
+pub fn newest(notes: u64) -> u64 needs { std.Unsafe, C } {
+    let stream = get64(notes + STREAM)
+    let found = 0u64
+    loop {
+        let buffer = C.pw_take(stream)
+        if buffer == 0 { break }
+        if found != 0 { C.pw_give(stream, found) }
+        found = buffer
+    }
+    found
+}
+
+pub fn give_back(notes: u64, buffer: u64) needs { std.Unsafe, C } { C.pw_give(get64(notes + STREAM), buffer) }
+
+/// Copies sound out of the ring, `from` being a place since the beginning.
+pub fn copy_sound(notes: u64, from: u64, to: u64, n: u64) needs { std.Unsafe, C } {
+    let at = from % RING_SIZE
+    let first = std.num.min(n, RING_SIZE - at)
+    C.memcpy(to, get64(notes + RING) + at, first)
+    C.memcpy(to + first, get64(notes + RING), n - first)
+}

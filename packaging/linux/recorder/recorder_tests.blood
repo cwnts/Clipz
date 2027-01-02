@@ -1,0 +1,100 @@
+// The parts that need neither a screen nor a graphics card.
+namespace recorder
+
+test "a picture keeps its shape" {
+    let (x, y, w, h) = fit(2560, 1440, 1920, 1080)
+    assert x == 0 && y == 0 && w == 1920 && h == 1080
+    let (x2, y2, w2, h2) = fit(3440, 1440, 1920, 1080)
+    assert x2 == 0 && w2 == 1920 && h2 == 803 && y2 == 138
+    let (x3, y3, w3, h3) = fit(1080, 1920, 1920, 1080)
+    assert y3 == 0 && h3 == 1080 && w3 == 607 && x3 == 656
+    // 1366x768 is not quite 16:9, which must not leave a black line.
+    let (_, _, w4, h4) = fit(1366, 768, 1920, 1080)
+    assert w4 == 1920 && h4 == 1080
+}
+
+test "the video has even sides the encoder can take" {
+    let plain = read_options([])?
+    let (w, h) = video_size(plain, 1365, 767)
+    assert w == 1366 && h == 768
+    let (w2, h2) = video_size(plain, 5120, 1440)
+    assert w2 == 4096 && h2 == 1152
+    let hevc = read_options(["--hevc"])?
+    let (w3, h3) = video_size(hevc, 5120, 1440)
+    assert w3 == 5120 && h3 == 1440
+    let small = read_options(["--size", "1281x721"])?
+    let (w4, h4) = video_size(small, 2560, 1440)
+    assert w4 == 1280 && h4 == 720
+}
+
+fn refused(words: [str]) -> bool {
+    let _ = read_options(words) catch { _ => return true }
+    false
+}
+
+test "options" {
+    let o = read_options(["--screen", "DP-1", "--sound", "a", "--sound", "b", "--fps", "30", "--raw"])?
+    assert o.screen == "DP-1" && o.sounds.len() == 2 && o.fps == 30 && o.raw
+    assert refused(["--fps"])
+    assert refused(["--fps", "0"])
+    assert refused(["--fps", "x"])
+    assert refused(["--size", "100"])
+    assert refused(["--nonsense", "1"])
+}
+
+test "the rate stays right" {
+    let interval = 16_666_666u64
+    // A 144 Hz screen: 60 of its pictures are taken in a second, not 48 or 72.
+    let taken = 0u64
+    let due = 0u64
+    for i in 0..1440 {
+        let at = i * 6_944_444
+        if at >= due {
+            taken += 1
+            due = next_due(due, at, interval)
+        }
+    }
+    assert taken >= 598 && taken <= 601
+    // After a pause it does not catch up.
+    assert next_due(1000, 9_000_000_000, interval) == 9_000_000_000 + interval
+}
+
+test "sound follows the clock" {
+    let second = 1_000_000_000u64
+    let (_, none) = sound_gap(second, 48000 - 4800)
+    assert none == 0
+    let (fill, missing) = sound_gap(second, 24000)
+    assert fill && missing == 24000
+    let (fill2, extra) = sound_gap(second, 58000)
+    assert !fill2 && extra == 10000
+}
+
+test "a packet says how long it is" {
+    let out = std.bytes.Bytes.new()
+    packet_head(mut out, 1, 5, true, 100)
+    let head = out.view_of()
+    // Everything after the cluster's own id and length, without the 100 bytes that follow.
+    assert head.len() == 12 + 17 + 9 + 4
+    assert head[11].to_u64() == head.len() - 12 + 100
+    assert head[28].to_u64() == 5
+    assert head[38].to_u64() == 0x81
+    assert head[41].to_u64() == 0x80
+}
+
+test "messages for the desktop" {
+    let message = request(3, 1, [1, 2, 3, 4])
+    assert message.len() == 12 && message[0] == 3 && message[4] == 1 && message[6] == 12
+    // The name with its zero, filled up to four bytes: 4 + 4 + 8 + 4 + 4
+    assert binding(7, "wl_seat", 2, 9).len() == 24
+    assert binding(7, "wl_output", 2, 9).len() == 28
+}
+
+test "formats" {
+    let properties = std.bytes.Bytes.new()
+    property(mut properties, 1, recorder.spa.ID, 7)
+    choice(mut properties, 2, 0, 3, recorder.spa.INT, [5, 5, 6])
+    let pod = object(recorder.spa.OBJECT, 4, properties.view_of())
+    assert pod.len() % 8 == 0
+    assert pod[0].to_u64() == pod.len() - 8
+    assert pair(1920, 1080) == 1920 + 1080 * 4_294_967_296
+}
